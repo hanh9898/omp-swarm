@@ -1,0 +1,123 @@
+{
+	"name": "omp-swarm",
+	"version": "0.1.0",
+	"description": "Agent swarms with a shared board, and an interview-first swarm planner, for omp",
+	"type": "module",
+	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/hanh9898/omp-swarm.git"
+	},
+	"keywords": ["omp", "omp-plugin", "oh-my-pi", "swarm", "agents"],
+	"files": ["index.ts", "store.ts", "config.ts", "board.tsx", "defaults.yml"],
+	"scripts": {
+		"test": "bun test"
+	},
+	"omp": {
+		"extensions": ["./index.ts"],
+		"settings": {
+			"boardKey": {
+				"type": "string",
+				"default": "alt+w",
+				"description": "Key that opens the board. Empty: no key. Applies the next time omp starts."
+			},
+			"dismissKey": {
+				"type": "string",
+				"default": "alt+x",
+				"description": "Key that hides the status line until a new post arrives. Empty: no key. Applies the next time omp starts."
+			},
+			"statusLine": {
+				"type": "boolean",
+				"default": true,
+				"description": "Show the latest board post under the composer while a swarm is open."
+			},
+			"maxMembers": {
+				"type": "number",
+				"default": 8,
+				"min": 0,
+				"description": "Most members that are not retired. Never above omp's task.maxConcurrency. 0: only omp's limit applies."
+			},
+			"workspace": {
+				"type": "enum",
+				"values": ["auto", "shared", "own"],
+				"default": "auto",
+				"description": "auto: one folder, separate copies when members would collide. shared: always one folder. own: every member that edits files gets a copy."
+			},
+			"retro": {
+				"type": "boolean",
+				"default": true,
+				"description": "Rate the swarm from 1 to 10 when it finishes."
+			},
+			"pingPongLimit": {
+				"type": "number",
+				"default": 6,
+				"min": 0,
+				"description": "After this many posts in a row between two members, the coordinator decides instead. 0: off."
+			},
+			"quietMinutes": {
+				"type": "number",
+				"default": 3,
+				"min": 0,
+				"description": "Remind the coordinator after this many minutes without a post while nobody works. 0: off."
+			},
+			"postMaxChars": {
+				"type": "number",
+				"default": 4000,
+				"min": 200,
+				"description": "Longest post, in characters."
+			},
+			"readMaxChars": {
+				"type": "number",
+				"default": 30000,
+				"min": 1000,
+				"description": "Most characters one swarm_read returns."
+			},
+			"settledAt": {
+				"type": "number",
+				"default": 0.7,
+				"min": 0,
+				"max": 1,
+				"description": "Judge score from which a point of the interview counts as settled."
+			},
+			"judgeTimeoutSeconds": {
+				"type": "number",
+				"default": 20,
+				"min": 1,
+				"description": "Longest wait for the judge, in seconds."
+			},
+			"maxInterviewRounds": {
+				"type": "number",
+				"default": 0,
+				"min": 0,
+				"description": "Most interview forms before the plan is written. 0: until every point is settled."
+			},
+			"questionsPerForm": {
+				"type": "number",
+				"default": 5,
+				"min": 1,
+				"max": 10,
+				"description": "Most questions in one interview form."
+			},
+			"maxExtraQuestions": {
+				"type": "number",
+				"default": 12,
+				"min": 0,
+				"max": 40,
+				"description": "Most points of its own the model may add to the interview."
+			},
+			"ratingTarget": {
+				"type": "number",
+				"default": 10,
+				"min": 1,
+				"max": 10,
+				"description": "A planned split rated below this is revised before you see the plan."
+			},
+			"ratingFixes": {
+				"type": "number",
+				"default": 1,
+				"min": 0,
+				"description": "Most revisions of the split before the plan is shown. 0: rate only."
+			}
+		}
+	}
+}

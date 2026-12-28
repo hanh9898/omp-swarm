@@ -1,0 +1,1058 @@
+// Agent swarms for omp: /swarm splits a task between named agents that talk on
+// one board, /swarm-plan interviews the user first and plans the split.
+//
+// Tools and hooks run in every agent of a session. Everything they share is in
+// the board file (store.ts); only the main session keeps state of its own.
+
+import { randomUUID } from "node:crypto";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import type { AgentRef } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type * as BoardView from "./board";
+import {
+	type AgentInfo,
+	agentExists,
+	bareRole,
+	type Config,
+	defaultsText,
+	type HostFacts,
+	isTaggedAgent,
+	loadConfig,
+	memberLimit,
+	mergeLists,
+	planPrompt,
+	projectFile,
+	type RoleInfo,
+	rulesText,
+	swarmPrompt,
+	usableDuties,
+	userFile,
+	type Values,
+} from "./config";
+import {
+	append,
+	type Board,
+	type BoardMember,
+	boardPath,
+	LEAD,
+	load,
+	type Member,
+	memberState,
+	MONITOR,
+	pingPong,
+	type Post,
+	usedNames,
+} from "./store";
+
+const PLUGIN = "omp-swarm";
+const MONITOR_EVERY_MS = 30_000;
+
+type Session = NonNullable<AgentRef["session"]>;
+type IrcMessage = Parameters<Session["deliverIrcMessage"]>[0];
+
+interface Question {
+	id: string;
+	question: string;
+}
+
+/** What the plugin takes from omp's internal modules. */
+export interface Omp {
+	/** The user's and the project's plugin settings, without defaults. */
+	stored(cwd: string): Promise<Record<string, unknown>>;
+	/** Agent types a member can have; `undefined` when omp cannot list them. */
+	agents(cwd: string): Promise<AgentInfo[] | undefined>;
+	/** The chat roles omp knows. */
+	roles(): Promise<RoleInfo[]>;
+	/** Whether a model of this role can run an agent. */
+	isChatRole(role: string): Promise<boolean>;
+	maxConcurrency(): Promise<number>;
+	/** The user's fallback models for a role. */
+	fallbacks(role: string): Promise<string[]>;
+	/** The agent's live session, revived if it was asleep; `undefined` when omp does not know the agent. */
+	wake(id: string): Promise<Session | undefined>;
+	/** Scores from 0 to 1 by question id. */
+	judge(
+		state: { request: string; facts: string[]; answers: { q: string; a: string }[] },
+		questions: Question[],
+		ctx: ExtensionContext,
+		signal: AbortSignal,
+	): Promise<Record<string, number>>;
+}
+
+/**
+ * The internal modules are imported on use, not at the top: they are not part
+ * of the extension API, and a static import of a module that moved would stop
+ * the whole plugin from loading instead of one feature.
+ */
+function ompInternals(pi: ExtensionAPI): Omp {
+	const settings = pi.pi.settings;
+	const orElse = async <T>(fallback: T, read: () => Promise<T>): Promise<T> => {
+		try {
+			return await read();
+		} catch (error) {
+			pi.logger.warn("omp-swarm: an omp module is not available", { error: String(error) });
+			return fallback;
+		}
+	};
+	const setting = <T>(id: string, fallback: T): Promise<T> =>
+		orElse(fallback, async () => {
+			const { lookup } = await import("@oh-my-pi/pi-coding-agent/config/registry");
+			return (lookup(id)?.get(settings) as T | undefined) ?? fallback;
+		});
+	return {
+		stored: cwd =>
+			orElse({}, async () => {
+				const { getPluginSettings } = await import("@oh-my-pi/pi-coding-agent/extensibility/plugins");
+				return getPluginSettings(PLUGIN, cwd);
+			}),
+		agents: cwd =>
+			orElse<AgentInfo[] | undefined>(undefined, async () => {
+				const { discoverAgents } = await import("@oh-my-pi/pi-coding-agent/task/discovery");
+				const disabled = await setting<readonly string[]>("task.disabledAgents", []);
+				const { agents } = await discoverAgents(cwd);
+				return agents.filter(agent => !disabled.includes(agent.name));
+			}),
+		roles: () => {
+			const models = settings.getModelRoles();
+			const configured = Object.keys(models).map(id => ({ id, model: models[id], builtIn: false }));
+			return orElse(configured, async () => {
+				const { getKnownRoleIds, getRoleInfo, MODEL_ROLE_IDS } = await import(
+					"@oh-my-pi/pi-coding-agent/config/model-roles"
+				);
+				const builtIn: readonly string[] = MODEL_ROLE_IDS;
+				return getKnownRoleIds(settings)
+					.filter(id => getRoleInfo(id, settings).section === "chat")
+					.map(id => ({ id, model: models[id], builtIn: builtIn.includes(id) }));
+			});
+		},
+		isChatRole: role =>
+			orElse(true, async () => {
+				const { getRoleInfo } = await import("@oh-my-pi/pi-coding-agent/config/model-roles");
+				return getRoleInfo(role, settings).section === "chat";
+			}),
+		maxConcurrency: () => setting("task.maxConcurrency", 0),
+		fallbacks: async role => (await setting<Record<string, string[]>>("retry.fallbackChains", {}))[role] ?? [],
+		wake: async id => {
+			const registry = pi.pi.AgentRegistry.global();
+			if (id === LEAD) return registry.get(LEAD)?.session ?? undefined;
+			if (!registry.get(id)) {
+				// After a resume, omp has not looked at the session's old agents yet.
+				const { ensurePersistedRoster } = await import("@oh-my-pi/pi-coding-agent/registry/persisted-agents");
+				await ensurePersistedRoster(registry, registry.get(LEAD)?.session?.sessionFile);
+			}
+			if (!registry.get(id)) return undefined;
+			const { AgentLifecycleManager } = await import("@oh-my-pi/pi-coding-agent/registry/agent-lifecycle");
+			return AgentLifecycleManager.global().ensureLive(id);
+		},
+		judge: async (state, questions, ctx, signal) => {
+			const { resolveJudge } = await import("@oh-my-pi/pi-coding-agent/judgment");
+			const judge = resolveJudge({
+				settings,
+				registry: ctx.modelRegistry,
+				sessionModel: ctx.model,
+				sessionId: ctx.sessionManager.getSessionId(),
+				purpose: "swarm-plan",
+			});
+			const { answers } = await judge.judge(
+				{
+					state,
+					questions: Object.fromEntries(
+						questions.map(({ id, question }) => [
+							id,
+							{
+								type: "noul" as const,
+								instructions: `Judging only what is written in the state: ${question}`,
+								criteria: {
+									true: "The state settles this explicitly, or says it does not apply",
+									false:
+										"The state is silent, vague, or contradicts itself on this, or only `facts` says it does not apply",
+								},
+							},
+						]),
+					),
+				},
+				{ signal },
+			);
+			return Object.fromEntries(Object.entries(answers).map(([id, answer]) => [id, answer.noul]));
+		},
+	};
+}
+
+// ─── Tool parameters ────────────────────────────────────────────────────────
+
+const string = (description: string) => ({ type: "string", description });
+
+const OPEN_PARAMS = {
+	type: "object",
+	properties: {
+		title: string("A few words naming the swarm"),
+		task: string("The user's request, word for word"),
+		members: {
+			type: "array",
+			minItems: 1,
+			items: {
+				type: "object",
+				properties: {
+					name: string("CamelCase, unique in this session, e.g. Parser. Also the name to spawn it with"),
+					group: string("Optional CamelCase name of a group; @Group mentions all of it"),
+					duty: string("A duty from the rules, e.g. worker"),
+					agent: string("Agent type, only if the user asked for another one than the duty's"),
+					role: string("Model role, only if the user asked for another one than the duty's"),
+					owns: string("What this member makes or answers: files, questions, exact scope"),
+					avoid: string("What it must not touch, and who owns that"),
+					done: string("Observable check that tells the work is finished: a command, a test, a rubric"),
+					checkedBy: string("Name of the member that checks it. Absent: @lead"),
+					checkout: string("Folder of its own copy, if it has one"),
+				},
+				required: ["name", "duty", "owns", "avoid", "done"],
+			},
+		},
+	},
+	required: ["title", "task", "members"],
+};
+
+const CLOSE_PARAMS = {
+	type: "object",
+	properties: {
+		retire: {
+			type: "array",
+			description: "Members that have nothing left to do or are being replaced",
+			items: {
+				type: "object",
+				properties: { name: { type: "string" }, reason: { type: "string" } },
+				required: ["name", "reason"],
+			},
+		},
+		finish: { type: "boolean", description: "Close the board: the work is done" },
+		score: { type: "number", minimum: 1, maximum: 10, description: "Your rating of the swarm" },
+		why: string("Why not a 10, and what would make it one"),
+	},
+};
+
+const AMBIGUITY_PARAMS = {
+	type: "object",
+	properties: {
+		request: string("The user's request, word for word"),
+		facts: { type: "array", items: { type: "string" }, description: "What you found in the repository or sources" },
+		answers: {
+			type: "array",
+			items: {
+				type: "object",
+				properties: { q: { type: "string" }, a: string("The user's own words") },
+				required: ["q", "a"],
+			},
+		},
+		extra: {
+			type: "array",
+			description: "Points only this task has",
+			items: {
+				type: "object",
+				properties: { id: string("Short id, e.g. login"), question: string("A yes/no question: is … stated?") },
+				required: ["id", "question"],
+			},
+		},
+		confirmed: {
+			type: "array",
+			items: { type: "string" },
+			description: "Ids of points the user confirmed in so many words",
+		},
+	},
+	required: ["request", "facts", "answers"],
+};
+
+interface OpenMember extends Omit<Member, "agent"> {
+	agent?: string;
+}
+export interface OpenDetails {
+	title: string;
+	members: Member[];
+}
+export type PostDetails = Pick<Post, "n" | "from" | "to" | "text">;
+
+const said = <T>(text: string, details?: T) => ({ content: [{ type: "text" as const, text }], details });
+const handle = (name: string): string => (name === LEAD ? "@lead" : `@${name}`);
+const message = (error: unknown): string =>
+	(error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim();
+
+const NAME = /^[A-Z][A-Za-z0-9]{0,31}$/;
+/** Mentions with a meaning of their own, and folders omp and this plugin keep next to the agents' transcripts. */
+const RESERVED = ["main", "lead", "all", "monitor", "swarm", "local", "changes", "blobs", "mcp"];
+
+/** The model and thinking level an agent last ran with, from its transcript. Switches made by a provider fallback do not count. */
+export function lastModel(entries: readonly { type: string }[]): { model?: string; level?: string } {
+	const models = entries.filter(entry => entry.type === "model_change") as {
+		type: string;
+		model: string;
+		resolvedModelIsFallback?: boolean;
+	}[];
+	const levels = entries.filter(entry => entry.type === "thinking_level_change") as {
+		type: string;
+		thinkingLevel?: string | null;
+	}[];
+	return {
+		model: models.findLast(entry => !entry.resolvedModelIsFallback)?.model,
+		level: levels.at(-1)?.thinkingLevel ?? undefined,
+	};
+}
+
+export function register(
+	pi: ExtensionAPI,
+	omp: Omp,
+	view: typeof BoardView,
+	keys: Pick<Values, "boardKey" | "dismissKey">,
+): void {
+	const registry = () => pi.pi.AgentRegistry.global();
+
+	/** Asked for on every use: `/new`, `/resume` and forks change the main session's file. */
+	function currentPath(): string {
+		const main = registry().get(LEAD);
+		const session = main?.session;
+		return boardPath(session ? session.sessionFile : main?.sessionFile, session?.sessionManager.getSessionId() ?? "");
+	}
+
+	function openBoard(): Board | undefined {
+		const board = load(currentPath());
+		return board?.closed ? undefined : board;
+	}
+
+	/** Read on every use, so that an edit applies at once. */
+	async function readConfig(cwd: string): Promise<Config> {
+		const config = await loadConfig(cwd, pi.pi.getAgentDir(), await omp.stored(cwd));
+		statusLine = config.values.statusLine;
+		return config;
+	}
+
+	async function hostFacts(cwd: string): Promise<HostFacts> {
+		const [agents, roles, maxConcurrency] = await Promise.all([omp.agents(cwd), omp.roles(), omp.maxConcurrency()]);
+		return { agents, roles, maxConcurrency };
+	}
+
+	/** The caller's name on the board. */
+	function author(ctx: ExtensionContext, board: Board | undefined): string {
+		if (ctx.agent.kind === "main") {
+			if (!board) throw new Error("No open swarm.");
+			return LEAD;
+		}
+		const member = board?.members.find(known => known.name === ctx.agent.id && known.retired === undefined);
+		if (!member) throw new Error("You are not a member of the open swarm.");
+		return member.name;
+	}
+
+	/** Appends a post and returns it with its number and the names it mentions. */
+	function writePost(path: string, from: string, text: string): { post: Post; board: Board } {
+		const uid = randomUUID();
+		append(path, { t: "post", ts: Date.now(), uid, from, text });
+		const board = load(path);
+		const post = board?.posts.find(known => known.uid === uid);
+		if (!board || !post) throw new Error("The post could not be read back from the board.");
+		return { post, board };
+	}
+
+	// ─── Waking agents ─────────────────────────────────────────────────────
+
+	async function deliver(from: string, to: string, body: string): Promise<string> {
+		if (registry().get(to)?.status === "aborted") return "Stopped";
+		let session: Session | undefined;
+		try {
+			session = await omp.wake(to);
+			if (!session) return "Not started";
+			const irc: IrcMessage = { id: randomUUID(), from, to, body, ts: Date.now() };
+			// Without a flag omp would also send the woken member's last words back as a private message. A relay
+			// interrupts a member's `wait` when it comes from a peer, a broadcast when it comes from its parent.
+			if (to !== LEAD) irc[from === LEAD ? "broadcast" : "wakeRelay"] = true;
+			return (await session.deliverIrcMessage(irc)) === "woken" ? "Woken" : "Working already";
+		} catch (error) {
+			if (session) return `Failed (${message(error)})`;
+			return `Could not wake (use write agent://${to}; ${message(error)})`;
+		}
+	}
+
+	/** Wakes everyone the post mentions; the result says how that went, by outcome. */
+	async function announce({ n, from, to, text, unknown, retired }: Post): Promise<string[]> {
+		const hint =
+			from === MONITOR
+				? "The plugin wrote this post, not an agent: act on it, but do not answer it."
+				: "Answer on the board with swarm_post. Read earlier posts with swarm_read.";
+		const body = `Board post #${n} from ${handle(from)}: ${text}\n(${hint})`;
+		const outcomes = await Promise.all(to.map(async name => ({ name, how: await deliver(from, name, body) })));
+		const lines = [...Map.groupBy(outcomes, ({ how }) => how)].map(
+			([how, group]) => `${how}: ${group.map(({ name }) => (name === LEAD ? "lead" : name)).join(", ")}.`,
+		);
+		if (retired.length > 0) lines.push(`Retired: ${retired.join(", ")} (mention the replacement).`);
+		if (unknown.length > 0) lines.push(`Unknown: ${unknown.map(name => `@${name}`).join(", ")}.`);
+		return lines;
+	}
+
+	const monitorPost = async (path: string, text: string): Promise<void> =>
+		void (await announce(writePost(path, MONITOR, text).post));
+
+	// ─── The main session ──────────────────────────────────────────────────
+
+	/** Session that already has the coordinator's rules in its conversation. */
+	let ruledSession: string | undefined;
+	const feed = view.createFeed({ path: currentPath, agent: id => registry().get(id) });
+	const lead = { stopped: false, sawWork: false, reminded: false };
+	let mainCtx: ExtensionContext | undefined;
+	let timer: Timer | undefined;
+	let screen: AbortController | undefined;
+	let statusLine = true;
+	let dismissedAt = -1;
+	let widgetShown = false;
+
+	/** Brings the status line and an open board up to date, and stops the clock when neither needs it. */
+	function refresh(): void {
+		const ctx = mainCtx;
+		if (!ctx) return;
+		feed.refresh();
+		const board = feed.board();
+		const open = board !== undefined && !board.closed;
+		const show = open && statusLine && board.posts.length !== dismissedAt;
+		if (show !== widgetShown && ctx.mode === "tui") {
+			widgetShown = show;
+			const row = () => view.statusRow({ feed, keys, onOpen: () => showBoard(ctx), onDismiss: dismiss });
+			ctx.ui.setWidget(PLUGIN, show ? row : undefined, { placement: "belowEditor" });
+		}
+		if ((open || screen) && !timer) timer = ctx.setInterval(refresh, view.REFRESH_MS);
+		else if (!open && !screen && timer) {
+			ctx.clearTimer(timer);
+			timer = undefined;
+		}
+	}
+
+	function dismiss(): void {
+		dismissedAt = feed.board()?.posts.length ?? -1;
+		refresh();
+	}
+
+	async function showBoard(ctx: ExtensionContext): Promise<void> {
+		if (screen || ctx.mode !== "tui") return;
+		const { lists } = await readConfig(ctx.cwd);
+		feed.refresh();
+		if (!feed.board()) {
+			ctx.ui.notify("No swarm in this session yet. Start one with /swarm <task>.", "info");
+			return;
+		}
+		const closing = new AbortController();
+		screen = closing;
+		refresh();
+		try {
+			await view.openScreen(ctx, { feed, keys: lists.keys, boardKey: keys.boardKey, signal: closing.signal });
+		} catch (error) {
+			if (!closing.signal.aborted) throw error;
+		} finally {
+			if (screen === closing) screen = undefined;
+			refresh();
+		}
+	}
+
+	/** Reminds the coordinator of a swarm in which nobody works or writes any more. */
+	async function monitor(): Promise<void> {
+		const ctx = mainCtx;
+		const board = openBoard();
+		if (!ctx || !board || lead.reminded || lead.stopped || !ctx.isIdle()) return;
+		if (ctx.getAsyncJobSnapshot()?.running.length) return;
+		const { quietMinutes } = (await readConfig(ctx.cwd)).values;
+		if (quietMinutes === 0) return;
+		const quietSince = Date.now() - quietMinutes * 60_000;
+		if ((board.posts.at(-1)?.ts ?? board.openedAt) > quietSince) return;
+		const posted = new Set(board.posts.map(post => post.from));
+		const states = board.members.map(member => ({
+			member,
+			state: memberState(member, registry().get(member.name)?.status, posted.has(member.name)),
+		}));
+		const names = (wanted: string) => states.filter(({ state }) => state === wanted).map(({ member }) => member.name);
+		if (names("active").length > 0) return;
+		// A resumed session stays quiet until its members work again, unless they were never spawned.
+		const forgotten = states.some(({ member, state }) => state === "not started" && member.openedAt < quietSince);
+		if (!lead.sawWork && !forgotten) return;
+		lead.reminded = true;
+		const lists = [
+			["Paused", names("paused")],
+			["Never started", names("not started")],
+		] as const;
+		const details = lists.flatMap(([label, who]) => (who.length > 0 ? [`${label}: ${who.join(", ")}.`] : []));
+		await monitorPost(
+			currentPath(),
+			[
+				`@lead Everyone has been quiet for ${quietMinutes} minutes and the swarm is still open. Finish it, or wake whoever is missing.`,
+				...details,
+			].join(" "),
+		);
+	}
+
+	async function startMain(ctx: ExtensionContext): Promise<void> {
+		mainCtx = ctx;
+		screen?.abort(new Error("The session changed"));
+		// A new session starts without widgets, a branch keeps those of the session it left.
+		if (ctx.mode === "tui") ctx.ui.setWidget(PLUGIN, undefined);
+		widgetShown = false;
+		dismissedAt = -1;
+		Object.assign(lead, { stopped: false, sawWork: false, reminded: false });
+		await readConfig(ctx.cwd);
+		refresh();
+	}
+
+	pi.on("session_start", async (_event, ctx) => {
+		if (ctx.agent.kind === "sub") {
+			const member = openBoard()?.members.find(known => known.name === ctx.agent.id);
+			if (member?.role) await restoreModel(ctx);
+			return;
+		}
+		await startMain(ctx);
+		ctx.setInterval(monitor, MONITOR_EVERY_MS);
+		const stopListening = registry().onChange(({ ref }) => {
+			if (ref.status !== "running" || !feed.board()?.members.some(member => member.name === ref.id)) return;
+			lead.sawWork = true;
+			lead.reminded = false;
+		});
+		pi.on("session_shutdown", () => {
+			stopListening();
+			screen?.abort(new Error("The session ended"));
+		});
+		if (ctx.mode !== "tui") return;
+		for (const setting of ["boardKey", "dismissKey"] as const) {
+			const key = keys[setting] as Parameters<ExtensionAPI["getShortcutConflict"]>[0];
+			const conflict = key ? pi.getShortcutConflict(key) : undefined;
+			if (!conflict) continue;
+			const holder =
+				conflict.kind === "extension"
+					? conflict.extensionPath
+					: conflict.kind === "keybinding"
+						? conflict.keybindings.join(", ")
+						: "omp";
+			const instead = setting === "boardKey" ? ", or use /swarm board" : "";
+			ctx.ui.notify(`${key} is already used by ${holder}. Change ${setting} in /settings${instead}.`, "warning");
+		}
+	});
+	pi.on("session_switch", (_event, ctx) => (ctx.agent.kind === "main" ? startMain(ctx) : undefined));
+	pi.on("session_branch", (_event, ctx) => (ctx.agent.kind === "main" ? startMain(ctx) : undefined));
+	const approvals = (_event: unknown, ctx: ExtensionContext): void =>
+		feed.approvals.set(ctx.getPendingToolApprovals().length);
+	pi.on("tool_approval_requested", approvals);
+	pi.on("tool_approval_resolved", approvals);
+
+	// ─── Models of members ─────────────────────────────────────────────────
+
+	/**
+	 * omp revives an agent on its agent type's model. This puts back the one it
+	 * last ran with, which is its role's, or what the user moved it to since.
+	 */
+	async function restoreModel(ctx: ExtensionContext): Promise<void> {
+		const { model, level } = lastModel(ctx.sessionManager.getEntries());
+		if (model && model !== `${ctx.model?.provider}/${ctx.model?.id}`) {
+			const resolved = ctx.models.resolve(model);
+			if (!resolved || !(await pi.setModel(resolved))) return;
+		}
+		type Level = Parameters<ExtensionAPI["setThinkingLevel"]>[0];
+		if (level && level !== pi.getThinkingLevel()) pi.setThinkingLevel(level as Level);
+	}
+
+	pi.on("before_subagent_spawn", async (event, ctx) => {
+		const board = ctx.agent.kind === "main" ? openBoard() : undefined;
+		if (!board || !event.spawnKey) return undefined;
+		// omp numbers a name that is taken; the board knows only the name without the number.
+		const taken = /^(.+)-\d+$/.exec(event.spawnKey)?.[1];
+		if (taken && board.members.some(member => member.name === taken)) {
+			return {
+				block: true,
+				reason: `${taken} is already used in this session. Mention it to wake it, or open a member with another name.`,
+			};
+		}
+		const role = board.members.find(
+			member => member.name === event.spawnKey && member.retired === undefined,
+		)?.role;
+		const model = role && pi.pi.settings.getModelRoles()[role];
+		if (!model) return undefined;
+		// The configured text, not "@role": with an alias omp keeps the agent type's thinking level.
+		const models = [...model.split(",").map(part => part.trim()), ...(await omp.fallbacks(role))];
+		return { model: models, note: `swarm role @${role}` };
+	});
+
+	pi.on("tool_call", (event, ctx) => {
+		if (event.toolName !== "task" || ctx.agent.kind !== "main") return undefined;
+		const board = openBoard();
+		if (!board) return undefined;
+		// `effort` would override the thinking level of the member's role.
+		let changed = false;
+		const withoutEffort = (item: Record<string, unknown>): Record<string, unknown> => {
+			if (!("effort" in item) || !board.members.some(member => member.name === item.name && member.role)) return item;
+			changed = true;
+			const { effort: _effort, ...rest } = item;
+			return rest;
+		};
+		const input = withoutEffort(event.input as Record<string, unknown>);
+		const tasks = Array.isArray(input.tasks) ? { tasks: input.tasks.map(withoutEffort) } : {};
+		return changed ? { input: { ...input, ...tasks } } : undefined;
+	});
+
+	// ─── Provider errors ───────────────────────────────────────────────────
+
+	pi.on("agent_end", async (event, ctx) => {
+		if (event.willContinue) return;
+		const last = event.messages.at(-1);
+		const stop = last?.role === "assistant" ? last : undefined;
+		if (ctx.agent.kind === "main") {
+			lead.stopped = stop?.stopReason === "aborted";
+			return;
+		}
+		if (stop?.stopReason !== "error") return;
+		const member = openBoard()?.members.find(known => known.name === ctx.agent.id && known.retired === undefined);
+		if (!member) return;
+		const reason = message(stop.errorMessage ?? "provider error").slice(0, 300);
+		const path = currentPath();
+		append(path, { t: "state", ts: Date.now(), name: member.name, paused: reason });
+		// In code quotes: an error text must not mention anyone.
+		await monitorPost(
+			path,
+			`@lead ${member.name} paused: \`${reason.replaceAll("`", "'")}\`. Mention it to retry, or replace it.`,
+		);
+	});
+
+	pi.on("agent_start", (_event, ctx) => {
+		if (ctx.agent.kind === "main") return;
+		const member = openBoard()?.members.find(known => known.name === ctx.agent.id);
+		if (member?.paused !== undefined) append(currentPath(), { t: "state", ts: Date.now(), name: member.name });
+	});
+
+	// ─── Tools ─────────────────────────────────────────────────────────────
+
+	/** Checks new members against the board, the session and the configuration; an empty `errors` means they can join. */
+	async function admit(asked: OpenMember[], board: Board | undefined, path: string, config: Config, cwd: string) {
+		const host = await hostFacts(cwd);
+		const duties = Object.fromEntries(usableDuties(config.lists, host.agents));
+		const errors: string[] = [];
+		const notes: string[] = [];
+		const members: Member[] = [];
+
+		const sessionFile = registry().get(LEAD)?.session?.sessionFile;
+		const transcripts = sessionFile
+			? await readdir(sessionFile.replace(/\.jsonl$/, "")).catch(() => [] as string[])
+			: [];
+		const taken = new Set([
+			...usedNames(path),
+			...registry()
+				.list()
+				.map(ref => ref.id.toLowerCase()),
+			...transcripts.filter(file => file.endsWith(".jsonl")).map(file => file.slice(0, -6).toLowerCase()),
+		]);
+		const active = board?.members.filter(member => member.retired === undefined) ?? [];
+		const names = new Map([...active, ...asked].map(member => [member.name.toLowerCase(), member.name]));
+		const groups = new Set(active.map(member => member.group?.toLowerCase()));
+
+		for (const { name, group, checkedBy, ...rest } of asked) {
+			const key = name.toLowerCase();
+			if (!NAME.test(name) || RESERVED.includes(key)) {
+				errors.push(`"${name}" cannot be a name: use CamelCase letters and digits, and none of omp's own names.`);
+			} else if (members.some(member => member.name.toLowerCase() === key)) {
+				errors.push(`${name} is in the list twice.`);
+			} else if (taken.has(key)) errors.push(`${name} is already used in this session; pick another name.`);
+			else if (groups.has(key)) errors.push(`${name} is a group; a member needs a name of its own.`);
+			if (group !== undefined) {
+				const groupKey = group.toLowerCase();
+				if (!NAME.test(group) || RESERVED.includes(groupKey)) errors.push(`"${group}" cannot be a group name.`);
+				else if (names.has(groupKey)) errors.push(`${group} is a member; a group needs a name of its own.`);
+			}
+
+			const checker = checkedBy?.replace(/^@/, "").toLowerCase();
+			const checks = checker && checker !== "lead" && checker !== LEAD.toLowerCase() ? names.get(checker) : undefined;
+			if (checker && checker !== "lead" && checker !== LEAD.toLowerCase() && (!checks || checks === name)) {
+				errors.push(`${name}: checkedBy must name another member, not "${checkedBy}".`);
+			}
+
+			const duty = duties[rest.duty];
+			if (!duty) errors.push(`${name}: no duty "${rest.duty}". Duties: ${Object.keys(duties).join(", ")}.`);
+			// An agent type the user picked keeps its own model: the duty's role would replace it.
+			const agent = rest.agent ?? duty?.agent ?? "";
+			const role = rest.role !== undefined ? bareRole(rest.role) : rest.agent !== undefined ? undefined : duty?.role;
+			if (duty && !agentExists(agent, host.agents)) {
+				errors.push(`${name}: no agent "${agent}". Agents: ${host.agents?.map(known => known.name).join(", ")}.`);
+			}
+			if (role && isTaggedAgent(agent)) {
+				errors.push(`${name}: ${agent} already is a model the user picked; leave out role.`);
+			} else if (role && !(await omp.isChatRole(role))) {
+				errors.push(`${name}: @${role} is not a chat role; no member can run on it.`);
+			} else if (role && !pi.pi.settings.getModelRoles()[role]) {
+				notes.push(`@${role} is not configured: ${name} runs on the default model of agent "${agent}".`);
+			}
+			members.push({ ...rest, name, agent, role, group, checkedBy: checks });
+		}
+
+		const limit = memberLimit(config.values, host.maxConcurrency);
+		if (limit > 0 && active.length + asked.length > limit) {
+			errors.push(
+				`${active.length + asked.length} members, and the limit is ${limit}. Use fewer, or retire members that are done.`,
+			);
+		}
+		return { members, errors, notes, host };
+	}
+
+	pi.registerTool({
+		name: "swarm_open",
+		label: "Open swarm",
+		description:
+			"Open the swarm's board, or add members to the open one. Writes each member's brief as a post. Only the coordinator (main agent) can call it, before spawning the members with `task`.",
+		parameters: OPEN_PARAMS,
+		approval: "read",
+		loadMode: "essential",
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			const { title, task, members: asked } = params as { title: string; task: string; members: OpenMember[] };
+			if (ctx.agent.kind !== "main") throw new Error("Only the coordinator can open a swarm.");
+			const path = currentPath();
+			const board = openBoard();
+			const config = await readConfig(ctx.cwd);
+			const { members, errors, notes, host } = await admit(asked, board, path, config, ctx.cwd);
+			if (errors.length > 0) throw new Error(`Nothing was written:\n${errors.map(line => `- ${line}`).join("\n")}`);
+
+			const ts = Date.now();
+			if (!board) append(path, { t: "open", ts, title, task });
+			// All members first: a brief mentions members that come later in the list.
+			for (const member of members) append(path, { t: "member", ts, ...member });
+			for (const { name, owns, avoid, done, checkout, checkedBy } of members) {
+				const lines = [`@${name} You own: ${owns}`, `Do not touch: ${avoid}`, `Done when: ${done}`];
+				if (checkout) lines.push(`Work in: ${checkout}`);
+				lines.push(`When done, mention: @${checkedBy ?? "lead"}`);
+				append(path, { t: "post", ts: Date.now(), uid: randomUUID(), from: LEAD, text: lines.join("\n") });
+			}
+			Object.assign(lead, { stopped: false, reminded: false });
+			refresh();
+
+			const last = load(path)?.posts.length ?? 0;
+			const first = last - members.length + 1;
+			const lines = [
+				`Posted ${members.length === 1 ? `brief #${last}` : `briefs #${first} to #${last}`}. Now spawn them with the task tool, using these exact names and agent types.`,
+				...members.map(({ name, agent, role }) => `- ${name}: agent ${agent}${role ? ` (@${role}, set for you)` : ""}`),
+				...notes,
+			];
+			const session = ctx.sessionManager.getSessionId();
+			if (ruledSession !== session) {
+				ruledSession = session;
+				lines.push("", "Rules for running this swarm:", "", rulesText(config, host));
+			}
+			return said<OpenDetails>(lines.join("\n"), { title: board?.title ?? title, members });
+		},
+		renderResult: ({ content, details }) =>
+			details
+				? view.openedView(details as OpenDetails, () => mainCtx && showBoard(mainCtx))
+				: view.answerView(content),
+	});
+
+	pi.registerTool({
+		name: "swarm_post",
+		label: "Post to the board",
+		description:
+			"Write a post on the swarm's board. Whoever it mentions (@Name, @Group, @lead, @all) is woken with it; without a mention nobody is.",
+		parameters: { type: "object", properties: { text: string("Markdown") }, required: ["text"] },
+		approval: "read",
+		loadMode: "essential",
+		// The result is drawn in place of the call. omp's own tools use this flag; the type leaves it out.
+		...{ mergeCallAndResult: true },
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			const { text } = params as { text: string };
+			const from = author(ctx, openBoard());
+			const { postMaxChars, pingPongLimit } = (await readConfig(ctx.cwd)).values;
+			if (text.length > postMaxChars) {
+				throw new Error("Post too long: put details in a file and post its path.");
+			}
+			const path = currentPath();
+			const { post, board } = writePost(path, from, text);
+			const pair = pingPong(board.posts, pingPongLimit);
+			let outcome: string[];
+			if (pair) {
+				const [a, b] = pair;
+				await monitorPost(path, `@lead ${a} and ${b} have exchanged ${pingPongLimit} posts; decide.`);
+				outcome = [`${b} was not woken: you two have exchanged ${pingPongLimit} posts, so @lead decides. End your turn.`];
+			} else outcome = await announce(post);
+			if (from === LEAD) refresh();
+			return said<PostDetails>(
+				[`Post #${post.n}.`, ...(outcome.length > 0 ? outcome : ["Nobody was mentioned, so nobody was woken."])].join(" "),
+				{ n: post.n, from, to: post.to, text },
+			);
+		},
+		renderCall: args => view.postView({ from: undefined, to: [], text: (args as { text?: string }).text ?? "" }, false),
+		renderResult: ({ content, details }, { expanded }) =>
+			details ? view.postView(details as PostDetails, expanded) : view.answerView(content),
+	});
+
+	pi.registerTool({
+		name: "swarm_read",
+		label: "Read the board",
+		description:
+			"Read the swarm's board: the posts you have not read yet, oldest first, and what every member is doing. `since` or `from` looks back without moving your place.",
+		parameters: {
+			type: "object",
+			properties: {
+				since: { type: "number", description: "Posts after this number, read or not" },
+				from: string("Only posts by this member"),
+			},
+		},
+		approval: "read",
+		loadMode: "essential",
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			const { since, from } = params as { since?: number; from?: string };
+			const path = currentPath();
+			const board = load(path);
+			// The coordinator may look back at a board it has closed.
+			const me = author(ctx, ctx.agent.kind === "main" || !board?.closed ? board : undefined);
+			if (!board) throw new Error("No open swarm.");
+			const writer = from?.replace(/^@/, "").toLowerCase();
+			const read = board.reads[me];
+			const after = since ?? (from === undefined ? (read ?? 0) : 0);
+			const wanted = board.posts.filter(
+				post =>
+					post.n > after &&
+					(writer === undefined || post.from.toLowerCase() === (writer === "lead" ? LEAD.toLowerCase() : writer)),
+			);
+
+			const { readMaxChars } = (await readConfig(ctx.cwd)).values;
+			const shown: string[] = [];
+			let size = 0;
+			for (const post of wanted) {
+				const block = `#${post.n} ${handle(post.from)}${post.to.length > 0 ? ` → ${post.to.map(handle).join(", ")}` : ""}\n${post.text}`;
+				if (shown.length > 0 && size + block.length > readMaxChars) break;
+				shown.push(block);
+				size += block.length;
+			}
+			const left = wanted.length - shown.length;
+			const last = wanted[shown.length - 1]?.n ?? 0;
+			if (since === undefined && from === undefined && last > (read ?? 0)) {
+				append(path, { t: "read", ts: Date.now(), name: me, n: last });
+			}
+
+			const lines: string[] = [];
+			const brief = board.posts.find(post => post.from === LEAD && post.text.startsWith(`@${me} You own:`));
+			if (brief && read === undefined && brief.n > last) lines.push(`Your assignment, #${brief.n}:\n${brief.text}`);
+			lines.push(...(shown.length > 0 ? shown : ["No unread posts."]));
+			if (left > 0) lines.push(`${left} more post(s): call swarm_read again${since === undefined ? "" : ` with since: ${last}`}.`);
+			const posted = new Set(board.posts.map(post => post.from));
+			const members = board.members.map(member => {
+				const about = [
+					member.duty,
+					member.group && `group ${member.group}`,
+					member.role && `@${member.role}`,
+					member.checkedBy && `checked by @${member.checkedBy}`,
+				].filter(Boolean);
+				const state = memberState(member, registry().get(member.name)?.status, posted.has(member.name));
+				return `- @${member.name} (${about.join(", ")}): ${state}`;
+			});
+			return said([...lines, `Members:\n${members.join("\n")}`].join("\n\n"));
+		},
+	});
+
+	pi.registerTool({
+		name: "swarm_close",
+		label: "Close swarm",
+		description:
+			"Retire members (`retire`) or close the board when the work is done (`finish`). Only the coordinator (main agent) can call it.",
+		parameters: CLOSE_PARAMS,
+		approval: "read",
+		loadMode: "essential",
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			const { retire = [], finish, score, why } = params as {
+				retire?: { name: string; reason: string }[];
+				finish?: boolean;
+				score?: number;
+				why?: string;
+			};
+			if (ctx.agent.kind !== "main") throw new Error("Only the coordinator can close a swarm.");
+			const board = openBoard();
+			if (!board) throw new Error("No open swarm.");
+			if (retire.length === 0 && !finish) throw new Error("Pass `retire`, `finish: true`, or both.");
+			const members = retire.map(({ name, reason }) => {
+				const wanted = name.replace(/^@/, "").toLowerCase();
+				const member = board.members.find(known => known.name.toLowerCase() === wanted && known.retired === undefined);
+				if (!member) throw new Error(`Nothing was written: ${name} is not a member, or is retired already.`);
+				return { name: member.name, reason };
+			});
+			const { retro } = (await readConfig(ctx.cwd)).values;
+			if (finish && retro && (score === undefined || !why)) {
+				throw new Error("Nothing was written: rate the swarm first, with `score` from 1 to 10 and `why`.");
+			}
+			if (score !== undefined && !(score >= 1 && score <= 10)) {
+				throw new Error("Nothing was written: `score` goes from 1 to 10.");
+			}
+
+			const path = currentPath();
+			const ts = Date.now();
+			for (const { name, reason } of members) append(path, { t: "retire", ts, name, reason });
+			if (finish) append(path, { t: "close", ts, score, why });
+			refresh();
+			const lines = members.length > 0 ? [`Retired: ${members.map(({ name }) => name).join(", ")}.`] : [];
+			if (finish) lines.push("The swarm is closed.");
+			return said(lines.join(" "));
+		},
+	});
+
+	pi.registerTool({
+		name: "swarm_ambiguity",
+		label: "Check for ambiguity",
+		description:
+			"Score how clear a request is, point by point, before a plan is written (/swarm-plan). Returns the points the user has not settled, lowest first.",
+		parameters: AMBIGUITY_PARAMS,
+		approval: "read",
+		loadMode: "essential",
+		async execute(_id, params, signal, _onUpdate, ctx) {
+			const { request, facts, answers, extra = [], confirmed = [] } = params as {
+				request: string;
+				facts: string[];
+				answers: { q: string; a: string }[];
+				extra?: Question[];
+				confirmed?: string[];
+			};
+			const { values, lists } = await readConfig(ctx.cwd);
+			if (extra.length > values.maxExtraQuestions) {
+				throw new Error(`Too many extra questions: at most ${values.maxExtraQuestions}.`);
+			}
+			const questions = Object.entries(lists.checks).map(([id, question]) => ({ id, question }));
+			for (const { id, question } of extra) {
+				if (questions.some(known => known.id === id)) throw new Error(`The id "${id}" is already used.`);
+				questions.push({ id, question });
+			}
+			const stray = confirmed.find(id => !questions.some(known => known.id === id));
+			if (stray !== undefined) throw new Error(`confirmed: there is no point "${stray}".`);
+			const asked = questions.filter(({ id }) => !confirmed.includes(id));
+
+			let scores: Record<string, number> = {};
+			if (asked.length > 0) {
+				const timeout = AbortSignal.timeout(values.judgeTimeoutSeconds * 1000);
+				try {
+					const either = signal ? AbortSignal.any([signal, timeout]) : timeout;
+					scores = await omp.judge({ request, facts, answers }, asked, ctx, either);
+				} catch (error) {
+					if (signal?.aborted) throw error;
+					const reason = timeout.aborted ? `no answer in ${values.judgeTimeoutSeconds} seconds` : message(error);
+					const list = asked.map(({ id, question }) => `- ${id}: ${question}`).join("\n");
+					return said(
+						`Judge unavailable (${reason}). Score these yourself against the same questions, and tell the user the judge was not used.\n${list}`,
+					);
+				}
+			}
+			const open = asked
+				.map(point => ({ ...point, score: scores[point.id] ?? 0 }))
+				.filter(({ score }) => score < values.settledAt)
+				.sort((a, b) => a.score - b.score);
+			const settled = `Settled ${questions.length - open.length}/${questions.length}.`;
+			if (open.length === 0) return said(`${settled} Write the plan.`);
+			const list = open.map(({ id, question, score }) => `- ${id} ${score.toFixed(2)}: ${question}`);
+			return said([settled, ...list].join("\n"));
+		},
+	});
+
+	// ─── Commands ──────────────────────────────────────────────────────────
+
+	/** Sends the prompt `build` makes from the configuration, and shows what is wrong with that configuration. */
+	async function send(
+		ctx: ExtensionCommandContext,
+		build: (config: Config, host: HostFacts) => string,
+	): Promise<void> {
+		const [config, host] = await Promise.all([readConfig(ctx.cwd), hostFacts(ctx.cwd)]);
+		const text = build(config, host);
+		if (config.warnings.length > 0) ctx.ui.notify(config.warnings.join("\n"), "warning");
+		const turn = pi.sendUserMessage(text, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
+		// It resolves when the turn ends. `omp -p` must wait for that; the terminal must take input meanwhile.
+		if (ctx.mode !== "tui") await turn;
+	}
+
+	/** Ends the open swarm in favour of a new one: nobody is woken by it any more. */
+	function supersede(ctx: ExtensionCommandContext, board: Board): void {
+		const path = currentPath();
+		const ts = Date.now();
+		const active = board.members.filter(member => member.retired === undefined);
+		for (const { name } of active) {
+			for (const job of ctx.getAsyncJobSnapshot()?.running ?? []) {
+				if (job.id === name || job.agentId === name) ctx.cancelAsyncJob(job.id);
+			}
+			append(path, { t: "retire", ts, name, reason: "superseded" });
+		}
+		append(path, { t: "close", ts, why: "superseded" });
+		refresh();
+	}
+
+	async function editConfig(ctx: ExtensionCommandContext): Promise<void> {
+		const files = { "For me (all projects)": userFile(pi.pi.getAgentDir()), "For this project": projectFile(ctx.cwd) };
+		if (!ctx.hasUI) {
+			process.stdout.write(`${Object.values(files).join("\n")}\n`);
+			return;
+		}
+		const choice = await ctx.ui.select("Edit swarm config", Object.keys(files));
+		const path = choice && files[choice as keyof typeof files];
+		if (!path) return;
+		const defaults = await defaultsText();
+		const commented = defaults.replace(/^(?!#|$)/gm, "# ");
+		let text: string | undefined = await readFile(path, "utf8").catch(() => commented);
+		while (true) {
+			text = await ctx.ui.editor("swarm.yml", text);
+			if (text === undefined) return;
+			const { warnings } = mergeLists([
+				{ source: "defaults.yml", text: defaults },
+				{ source: path, text },
+			]);
+			if (warnings.length === 0) break;
+			ctx.ui.notify(warnings.join("\n"), "error");
+		}
+		await mkdir(dirname(path), { recursive: true });
+		await writeFile(path, text);
+		ctx.ui.notify(`Saved ${path}. Simple values are in /settings, Plugins, ${PLUGIN}.`, "info");
+	}
+
+	pi.registerCommand("swarm", {
+		description: "Split a task between agents that talk on one board (board, config, or a task)",
+		getArgumentCompletions: prefix =>
+			[
+				{ value: "board", label: "board", description: "Open the board" },
+				{ value: "config", label: "config", description: "Edit duties, prompts and keys" },
+			].filter(({ value }) => value.startsWith(prefix.trim())),
+		handler: async (args, ctx) => {
+			const task = args.trim();
+			if (task === "board") return showBoard(ctx);
+			if (task === "config") return editConfig(ctx);
+			if (task === "") {
+				ctx.ui.notify("Usage: /swarm <task>, /swarm board or /swarm config", "info");
+				return;
+			}
+			const board = openBoard();
+			if (board) {
+				const again = await ctx.ui.confirm(
+					"A swarm is still open",
+					"Start another one? The current board will be closed; its members stop being woken.",
+				);
+				if (!again) return;
+				supersede(ctx, board);
+			}
+			ruledSession = ctx.sessionManager.getSessionId();
+			await send(ctx, (config, host) => swarmPrompt(task, config, host));
+		},
+	});
+
+	pi.registerCommand("swarm-plan", {
+		description: "Interview you until the task is clear, then plan it for a swarm",
+		handler: async (args, ctx) => {
+			if (!ctx.sessionModes) {
+				ctx.ui.notify("/swarm-plan needs the interactive omp terminal", "error");
+				return;
+			}
+			const entered = await ctx.sessionModes.set({ mode: "plan", action: "enter" });
+			if (!entered.ok) {
+				ctx.ui.notify(entered.message, "error");
+				return;
+			}
+			await send(ctx, (config, host) => planPrompt(args.trim(), config, host));
+		},
+	});
+
+	type Chord = Parameters<ExtensionAPI["registerShortcut"]>[0];
+	if (keys.boardKey) {
+		pi.registerShortcut(keys.boardKey as Chord, { description: "Open the swarm's board", handler: showBoard });
+	}
+	if (keys.dismissKey) {
+		pi.registerShortcut(keys.dismissKey as Chord, { description: "Hide the swarm's status line", handler: dismiss });
+	}
+}
+
+export default async function ompSwarm(pi: ExtensionAPI): Promise<void> {
+	const omp = ompInternals(pi);
+	const cwd = process.cwd();
+	const { values } = await loadConfig(cwd, pi.pi.getAgentDir(), await omp.stored(cwd));
+	// Imported here so that the tests, which have no omp to draw with, can load this file.
+	register(pi, omp, await import("./board"), values);
+}

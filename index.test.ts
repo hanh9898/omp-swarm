@@ -1,0 +1,547 @@
+import { afterAll, beforeEach, describe, expect, test } from "bun:test";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import {
+	defaultsText,
+	dutyTable,
+	type HostFacts,
+	loadConfig,
+	mergeLists,
+	planPrompt,
+	resolveValues,
+	roster,
+	rulesText,
+	swarmPrompt,
+} from "./config";
+import { lastModel, type Omp, register } from "./index";
+import {
+	append,
+	type Board,
+	BoardFile,
+	boardPath,
+	type Entry,
+	fold,
+	LEAD,
+	load,
+	type Member,
+	mentions,
+	type Post,
+} from "./store";
+
+const root = mkdtempSync(join(tmpdir(), "omp-swarm-test-"));
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+let cases = 0;
+const freshDir = (): string => {
+	const dir = join(root, String(++cases));
+	mkdirSync(dir);
+	return dir;
+};
+
+const member = (name: string, more: Partial<Member> = {}): Member => ({
+	name,
+	duty: "worker",
+	agent: "task",
+	owns: `${name}'s files`,
+	avoid: "the rest",
+	done: "tests pass",
+	...more,
+});
+const lines = (...entries: Entry[]): string => entries.map(entry => `${JSON.stringify(entry)}\n`).join("");
+const open = (title = "T"): Entry => ({ t: "open", ts: 1, title, task: "do it" });
+const joins = (...members: Member[]): Entry[] => members.map(known => ({ t: "member", ts: 1, ...known }));
+const post = (from: string, text: string, uid = `${from}:${text}`): Entry => ({ t: "post", ts: 1, uid, from, text });
+
+// ─── store.ts ───────────────────────────────────────────────────────────────
+
+describe("board file", () => {
+	test("posts appended by four processes at once are all numbered, each once", async () => {
+		const path = join(freshDir(), "swarm", "board.jsonl");
+		append(path, open());
+		const script = `
+			const { append } = await import(${JSON.stringify(join(import.meta.dir, "store.ts"))});
+			for (let i = 0; i < 50; i++) append(${JSON.stringify(path)}, { t: "post", ts: i, uid: process.argv.at(-1) + i, from: "A", text: "x".repeat(3000) });
+		`;
+		const writers = ["a", "b", "c", "d"].map(id => Bun.spawn([process.execPath, "-e", script, id], { stderr: "inherit" }));
+		expect(await Promise.all(writers.map(writer => writer.exited))).toEqual([0, 0, 0, 0]);
+		const posts = load(path)?.posts ?? [];
+		expect(posts.map(({ n }) => n)).toEqual(Array.from({ length: 200 }, (_, i) => i + 1));
+		expect(new Set(posts.map(({ uid }) => uid)).size).toBe(200);
+	});
+
+	test("a line cut short loses only itself", () => {
+		const path = join(freshDir(), "board.jsonl");
+		append(path, open());
+		append(path, post("A", "one"));
+		appendFileSync(path, '{"t":"post","ts":1,"uid":"cut","fr');
+		append(path, post("A", "two"));
+		expect(load(path)?.posts.map(({ n, text }) => [n, text])).toEqual([
+			[1, "one"],
+			[2, "two"],
+		]);
+	});
+
+	test("a second open starts over", () => {
+		const board = fold(lines(open("first"), post("A", "old"), { t: "close", ts: 2 }, open("second"), post("A", "new")));
+		expect(board?.title).toBe("second");
+		expect(board?.closed).toBeUndefined();
+		expect(board?.posts.map(({ n, text }) => [n, text])).toEqual([[1, "new"]]);
+	});
+
+	test("following the file gives the same board as reading it whole, and waits for whole lines", () => {
+		const path = join(freshDir(), "board.jsonl");
+		const file = new BoardFile(path);
+		expect(file.refresh()).toBeUndefined();
+		append(path, open());
+		append(path, post("A", "tiếng Việt"));
+		const before = file.refresh();
+		expect(before).toEqual(load(path) as Board);
+		expect(file.refresh()).toBeUndefined();
+		const line = lines(post("A", "ở giữa"));
+		const cut = Buffer.from(line);
+		appendFileSync(path, cut.subarray(0, cut.length - 6));
+		expect(file.refresh()).toBeUndefined();
+		appendFileSync(path, cut.subarray(cut.length - 6));
+		const after = file.refresh();
+		expect(after?.posts.map(({ text }) => text)).toEqual(["tiếng Việt", "ở giữa"]);
+		expect(after?.posts[0]).toBe(before?.posts[0] as Post);
+	});
+});
+
+test("mentions", () => {
+	const members = [
+		member("Fix1", { group: "Fix" }),
+		member("Fix2", { group: "Fix" }),
+		member("Parser"),
+		{ ...member("Old", { group: "Fix" }), retired: "done" },
+	];
+	const to = (text: string) => mentions(text, members).to;
+	expect(to("@fix look")).toEqual(["Fix1", "Fix2"]);
+	expect(to("@all stop")).toEqual([LEAD, "Fix1", "Fix2", "Parser"]);
+	expect(to("(@PARSER) and @lead, **@Fix1**.")).toEqual(["Parser", LEAD, "Fix1"]);
+	expect(to("`@Parser` and ```\n@Fix1\n``` and a@parser.com and @parser/core")).toEqual([]);
+	expect(mentions("@media @Old", members)).toEqual({ to: [], unknown: ["media"], retired: ["Old"] });
+});
+
+// ─── config.ts ──────────────────────────────────────────────────────────────
+
+const AGENTS = ["task", "sonic", "scout", "reviewer", "security-reviewer"].map(name => ({ name, description: name }));
+const host = (more: Partial<HostFacts> = {}): HostFacts => ({ agents: AGENTS, roles: [], maxConcurrency: 32, ...more });
+const configured = async (user?: string, project?: string, stored: Record<string, unknown> = {}) => {
+	const dir = freshDir();
+	mkdirSync(join(dir, ".omp"));
+	if (user !== undefined) writeFileSync(join(dir, "swarm.yml"), user);
+	if (project !== undefined) writeFileSync(join(dir, ".omp", "swarm.yml"), project);
+	return loadConfig(dir, dir, stored);
+};
+
+describe("configuration", () => {
+	test("the project wins over the user, the user over the defaults, key by key", async () => {
+		const { lists, warnings } = await configured(
+			"duties:\n  verifier: { role: '@user' }\n  scout: { use: Mine. }",
+			"duties:\n  verifier: { role: project }\n  translator: { agent: sonic, use: Translates. }\n  critic: null",
+		);
+		const { lists: defaults } = await configured();
+		expect(warnings).toEqual([]);
+		expect(lists.duties.verifier).toEqual({ ...defaults.duties.verifier, role: "project" });
+		expect(lists.duties.scout).toEqual({ ...defaults.duties.scout, use: "Mine." });
+		const table = dutyTable({ values: resolveValues({}, {}).values, lists, warnings }, AGENTS);
+		expect(table).toContain("| translator | Translates. |");
+		expect(table).not.toContain("| critic |");
+		// This omp has no agent called designer.
+		expect(table).not.toContain("| designer |");
+	});
+
+	test("a wrong value loses only its own key, a broken file only itself", async () => {
+		const { lists, warnings } = await configured(
+			"duties:\n  verifier: { agent: 5, role: mine }\nchecks: { goal: [1] }\nnonsense: 1",
+			"duties: [unclosed",
+		);
+		const { lists: defaults } = await configured();
+		expect(lists.duties.verifier).toEqual({ ...defaults.duties.verifier, role: "mine" });
+		expect(lists.checks).toEqual(defaults.checks);
+		expect(warnings).toHaveLength(4);
+		expect(warnings[0]).toMatch(/^swarm\.yml \(.+swarm\.yml\): duties\.verifier\.agent must be a string$/);
+	});
+
+	test("a setting that is missing or out of range falls back to the default in package.json", async () => {
+		const { values, warnings } = await configured(undefined, undefined, { settledAt: 7, maxMembers: 3, workspace: "x" });
+		const { settings } = JSON.parse(readFileSync(join(import.meta.dir, "package.json"), "utf8")).omp;
+		expect(values.settledAt).toBe(settings.settledAt.default);
+		expect(values.workspace).toBe(settings.workspace.default);
+		expect(values.boardKey).toBe(settings.boardKey.default);
+		expect(values.maxMembers).toBe(3);
+		expect(warnings).toHaveLength(2);
+	});
+
+	test("one key does one thing, and escape always goes back", async () => {
+		const text = "keys:\n  zoom: [j, G, w]\n  back: null\n  up: [escape]";
+		const { lists, warnings } = mergeLists([
+			{ source: "defaults", text: await defaultsText() },
+			{ source: "user", text },
+		]);
+		expect(lists.keys.zoom).toEqual(["w"]);
+		expect(lists.keys.last).toEqual(["shift+g"]);
+		expect(lists.keys.back).toEqual(["escape"]);
+		expect(lists.keys.up).toEqual([]);
+		expect(warnings).toHaveLength(3);
+	});
+
+	test("the default prompts have no blanks left, and the task is not a template", async () => {
+		const config = await configured();
+		const task = "Explain {{rules}} and {{duties}}";
+		for (const prompt of [swarmPrompt(task, config, host()), planPrompt(task, config, host())]) {
+			expect(prompt).toContain(task);
+			expect(prompt.replace(task, "")).not.toContain("{{");
+		}
+		expect(config.warnings).toEqual([]);
+	});
+
+	test("switches leave out what they switch off", async () => {
+		const rules = async (stored: Record<string, unknown>, maxConcurrency: number) =>
+			rulesText(await configured(undefined, undefined, stored), host({ maxConcurrency }));
+		const rated = "scale of 1 to 10";
+		expect(await rules({}, 32)).toContain(rated);
+		expect(await rules({ retro: false }, 32)).not.toContain(rated);
+		expect(await rules({ maxMembers: 0 }, 0)).not.toMatch(/at most \d+ members/);
+		expect(await rules({ maxMembers: 0 }, 5)).toContain("at most 5 members");
+		expect(await rules({ maxMembers: 8 }, 5)).toContain("at most 5 members");
+	});
+
+	test("roles on one model share a line; a duty's role without a model is named", async () => {
+		const { lists } = await configured();
+		const text = roster(lists, [
+			{ id: "plan", model: "a/big", builtIn: true },
+			{ id: "slow", model: "a/big", builtIn: true },
+			{ id: "smol", model: "a/small", builtIn: true },
+			{ id: "mine", model: "a/small", builtIn: false },
+			{ id: "vision", builtIn: true },
+		]);
+		expect(text).toContain("@plan, @slow = a/big");
+		expect(text).toContain("@mine = a/small");
+		expect(text).not.toContain("@smol");
+		expect(text).toMatch(/@vision.* = not configured/);
+	});
+});
+
+// ─── index.ts ───────────────────────────────────────────────────────────────
+
+type Handler = (event: never, ctx: ExtensionContext) => unknown;
+interface Tool {
+	name: string;
+	execute(id: string, params: unknown, signal: undefined, onUpdate: undefined, ctx: ExtensionContext): Promise<{
+		content: { text: string }[];
+	}>;
+}
+interface FakeRef {
+	id: string;
+	status: string;
+	session?: unknown;
+}
+
+interface Swarm {
+	omp: Omp;
+	/** What the registry knows. */
+	agents: Map<string, FakeRef>;
+	/** Messages delivered so far. */
+	woken: { to: string; body: string }[];
+	path: string;
+	board(): Board | undefined;
+	call(tool: string, params: unknown, as?: string): Promise<string>;
+	/** Runs the main session's handler of an event. */
+	emit(name: string, event: unknown): unknown;
+}
+
+/** The plugin with a made-up omp around it. */
+function plugin(settings: Record<string, unknown> = {}): Swarm {
+	const dir = freshDir();
+	const sessionFile = join(dir, "main.jsonl");
+	const agents = new Map<string, FakeRef>();
+	agents.set(LEAD, {
+		id: LEAD,
+		status: "running",
+		session: { sessionFile, sessionManager: { getSessionId: () => "s1" } },
+	});
+	const tools = new Map<string, Tool>();
+	const handlers = new Map<string, Handler>();
+	const woken: Swarm["woken"] = [];
+	const roles: Record<string, string> = { plan: "a/big:high", slow: "a/big:max, a/other" };
+	const omp: Omp = {
+		stored: async () => settings,
+		agents: async () => AGENTS,
+		roles: async () => [],
+		isChatRole: async role => role !== "judge",
+		maxConcurrency: async () => 32,
+		fallbacks: async role => (role === "plan" ? ["b/spare"] : []),
+		wake: async id => {
+			if (id !== LEAD && !agents.has(id)) return undefined;
+			const deliverIrcMessage = async ({ body }: { body: string }) => {
+				woken.push({ to: id, body });
+				return "woken";
+			};
+			return { deliverIrcMessage } as never;
+		},
+		judge: async () => ({}),
+	};
+	const pi = {
+		pi: {
+			AgentRegistry: { global: () => ({ get: (id: string) => agents.get(id), list: () => [...agents.values()] }) },
+			settings: { getModelRoles: () => roles },
+			getAgentDir: () => dir,
+		},
+		on: (name: string, handler: Handler) => handlers.set(name, handler),
+		registerTool: (tool: Tool) => tools.set(tool.name, tool),
+		registerCommand() {},
+		registerShortcut() {},
+	} as unknown as ExtensionAPI;
+	const view = { REFRESH_MS: 500, createFeed: () => ({ refresh() {}, board: () => undefined }) } as never;
+	register(pi, omp, view, { boardKey: "", dismissKey: "" });
+
+	const ctx = (id = LEAD) =>
+		({
+			agent: { kind: id === LEAD ? "main" : "sub", id },
+			cwd: dir,
+			mode: "print",
+			sessionManager: { getSessionId: () => "s1" },
+		}) as unknown as ExtensionContext;
+	const path = boardPath(sessionFile, "s1");
+	return {
+		omp,
+		agents,
+		woken,
+		path,
+		board: () => load(path),
+		call: async (tool, params, as = LEAD) => {
+			const result = await tools.get(tool)?.execute("1", params, undefined, undefined, ctx(as));
+			return result?.content[0].text ?? "";
+		},
+		emit: (name, event) => handlers.get(name)?.(event as never, ctx()),
+	};
+}
+
+const asked = (name: string, more: Record<string, unknown> = {}) => ({
+	name,
+	duty: "worker",
+	owns: "files",
+	avoid: "rest",
+	done: "test",
+	...more,
+});
+const opening = (...members: unknown[]) => ({ title: "T", task: "do it", members });
+
+describe("swarm_open", () => {
+	test("writes the board, one brief per member, and the rules once", async () => {
+		const swarm = plugin();
+		const members = [asked("Parser", { checkedBy: "Checker" }), asked("Checker", { duty: "verifier", role: "@plan" })];
+		const first = await swarm.call("swarm_open", opening(...members));
+		expect(swarm.board()?.members.map(({ name, role, checkedBy }) => [name, role, checkedBy])).toEqual([
+			["Parser", undefined, "Checker"],
+			["Checker", "plan", undefined],
+		]);
+		expect(swarm.board()?.posts.map(({ from, to }) => [from, to])).toEqual([
+			[LEAD, ["Parser", "Checker"]],
+			[LEAD, ["Checker"]],
+		]);
+		expect(first).toContain("Rules for running this swarm");
+		const second = await swarm.call("swarm_open", opening(asked("Docs")));
+		expect(second).not.toContain("Rules for running this swarm");
+		expect(swarm.board()?.members).toHaveLength(3);
+	});
+
+	test.each([
+		["a name twice", [asked("Parser"), asked("PARSER")], "twice"],
+		["a name of omp's own", [asked("Main")], "cannot be a name"],
+		["a role that is not for chat", [asked("Parser", { role: "judge" })], "@judge is not a chat role"],
+		["a duty nobody defined", [asked("Parser", { duty: "boss" })], 'no duty "boss"'],
+		["a role on a model the user tagged", [asked("Parser", { agent: "m1", role: "plan" })], "leave out role"],
+		["a checker outside the swarm", [asked("Parser", { checkedBy: "Nobody" })], "checkedBy"],
+		["a group named like a member", [asked("Parser", { group: "Docs" }), asked("Docs")], "Docs is a member"],
+	])("refuses %s and writes nothing", async (_what, members, error) => {
+		const swarm = plugin();
+		expect(swarm.call("swarm_open", opening(...members))).rejects.toThrow(error);
+		expect(existsSync(swarm.path)).toBe(false);
+	});
+
+	test("refuses names used before in the session, and more members than allowed", async () => {
+		const swarm = plugin({ maxMembers: 2 });
+		await swarm.call("swarm_open", opening(asked("Parser")));
+		await swarm.call("swarm_close", { finish: true, score: 9, why: "slow start" });
+		swarm.agents.set("Task1", { id: "Task1", status: "idle" });
+		expect(swarm.call("swarm_open", opening(asked("Parser")))).rejects.toThrow("Parser is already used");
+		expect(swarm.call("swarm_open", opening(asked("Task1")))).rejects.toThrow("Task1 is already used");
+		expect(swarm.call("swarm_open", opening(asked("A"), asked("B"), asked("C")))).rejects.toThrow("the limit is 2");
+	});
+
+	test("an agent the user picked does not get the duty's role", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("Shape", { duty: "architect", agent: "m1" })));
+		expect(swarm.board()?.members[0]).toMatchObject({ agent: "m1" });
+		expect(swarm.board()?.members[0].role).toBeUndefined();
+	});
+
+	test("only the coordinator opens a swarm", () => {
+		expect(plugin().call("swarm_open", opening(asked("A")), "Task1")).rejects.toThrow("Only the coordinator");
+	});
+});
+
+describe("spawning members", () => {
+	const spawn = (swarm: Swarm, spawnKey: string) => swarm.emit("before_subagent_spawn", { spawnKey });
+
+	test("a member runs on its role's models, then the role's fallbacks", async () => {
+		const swarm = plugin();
+		await swarm.call(
+			"swarm_open",
+			opening(asked("Shape", { duty: "architect" }), asked("Checker", { duty: "verifier" }), asked("Eye", { duty: "viewer" })),
+		);
+		expect(await spawn(swarm, "Shape")).toMatchObject({ model: ["a/big:high", "b/spare"] });
+		expect(await spawn(swarm, "Checker")).toMatchObject({ model: ["a/big:max", "a/other"] });
+		// @vision has no model here; Stranger is not on the board.
+		expect(await spawn(swarm, "Eye")).toBeUndefined();
+		expect(await spawn(swarm, "Stranger")).toBeUndefined();
+		expect(await spawn(swarm, "Shape-2")).toMatchObject({ block: true });
+		await swarm.call("swarm_close", { finish: true, score: 9, why: "x" });
+		expect(await spawn(swarm, "Shape")).toBeUndefined();
+	});
+
+	test("`effort` is dropped for members with a role only", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("Shape", { duty: "architect" }), asked("Parser")));
+		const tasks = ["Shape", "Parser", "Other"].map(name => ({ name, task: "x", effort: "lo" }));
+		const event = { toolName: "task", input: { context: "c", tasks } };
+		expect(await swarm.emit("tool_call", event)).toEqual({
+			input: { context: "c", tasks: [{ name: "Shape", task: "x" }, tasks[1], tasks[2]] },
+		});
+		expect(await swarm.emit("tool_call", { toolName: "task", input: { tasks: [tasks[2]] } })).toBeUndefined();
+	});
+
+	test("a revived member gets the model it last ran with, not a fallback", () => {
+		const change = (model: string, more = {}) => ({ type: "model_change", model, ...more });
+		const entries = [
+			change("a/big", { role: "default" }),
+			{ type: "thinking_level_change", thinkingLevel: "high" },
+			change("a/picked", { role: "temporary" }),
+			{ type: "thinking_level_change", thinkingLevel: "low" },
+			change("b/spare", { resolvedModelIsFallback: true }),
+		];
+		expect(lastModel(entries)).toEqual({ model: "a/picked", level: "low" });
+		expect(lastModel([])).toEqual({ model: undefined, level: undefined });
+	});
+});
+
+describe("swarm_post", () => {
+	let swarm: Swarm;
+	beforeEach(async () => {
+		swarm = plugin({ pingPongLimit: 4, postMaxChars: 200 });
+		await swarm.call("swarm_open", opening(asked("A"), asked("B"), asked("Late"), asked("Gone")));
+		await swarm.call("swarm_close", { retire: [{ name: "Gone", reason: "done" }] });
+		swarm.agents.set("A", { id: "A", status: "running" });
+		swarm.agents.set("B", { id: "B", status: "idle" });
+	});
+
+	test("wakes whoever is mentioned and says how that went", async () => {
+		swarm.agents.set("Halted", { id: "Halted", status: "aborted" });
+		const said = await swarm.call("swarm_post", { text: "@B @Late @Gone @foo done" }, "A");
+		expect(said).toBe(
+			"Post #5. Woken: B. Not started: Late. Retired: Gone (mention the replacement). Unknown: @foo.",
+		);
+		expect(swarm.woken.map(({ to }) => to)).toEqual(["B"]);
+		expect(swarm.woken[0].body).toStartWith("Board post #5 from @A: @B @Late");
+	});
+
+	test("does not wake a member that was stopped", async () => {
+		swarm.agents.set("B", { id: "B", status: "aborted" });
+		expect(await swarm.call("swarm_post", { text: "@B go" })).toContain("Stopped: B.");
+		expect(swarm.woken).toEqual([]);
+	});
+
+	test("two members that only answer each other are handed to the coordinator", async () => {
+		for (const [from, to] of ["AB", "BA", "AB"]) await swarm.call("swarm_post", { text: `@${to} no` }, from);
+		swarm.woken.length = 0;
+		const said = await swarm.call("swarm_post", { text: "@A no" }, "B");
+		expect(said).toContain("A was not woken");
+		expect(swarm.woken.map(({ to }) => to)).toEqual([LEAD]);
+		expect(swarm.board()?.posts.at(-1)?.text).toContain("exchanged 4 posts; decide.");
+		// The coordinator's answer starts the count again.
+		await swarm.call("swarm_post", { text: "@A @B do it A's way" });
+		swarm.woken.length = 0;
+		await swarm.call("swarm_post", { text: "@B fine" }, "A");
+		expect(swarm.woken.map(({ to }) => to)).toEqual(["B"]);
+	});
+
+	test("refuses long posts and agents that are not members", async () => {
+		expect(swarm.call("swarm_post", { text: "x".repeat(201) }, "A")).rejects.toThrow("Post too long");
+		expect(swarm.call("swarm_post", { text: "hi" }, "Stranger")).rejects.toThrow("not a member");
+		expect(swarm.call("swarm_post", { text: "hi" }, "Gone")).rejects.toThrow("not a member");
+		expect(swarm.board()?.posts).toHaveLength(4);
+	});
+});
+
+describe("swarm_read", () => {
+	test("a long board comes in parts, oldest first, with the reader's own brief", async () => {
+		const swarm = plugin({ readMaxChars: 1000 });
+		const long = "y".repeat(700);
+		await swarm.call("swarm_open", opening(asked("A", { owns: long }), asked("B", { owns: long })));
+		await swarm.call("swarm_post", { text: "third" }, "A");
+		const first = await swarm.call("swarm_read", {}, "B");
+		expect(first).toContain("Your assignment, #2:");
+		expect(first).toContain("#1 @lead → @A");
+		expect(first).toContain("2 more post(s)");
+		const second = await swarm.call("swarm_read", {}, "B");
+		expect(second).not.toContain("#1 @lead");
+		expect(second).toContain("#2 @lead → @B");
+		expect(second).toContain("#3 @A\nthird");
+		expect(await swarm.call("swarm_read", {}, "B")).toContain("No unread posts.");
+	});
+
+	test("looking back does not move the reader's place", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("A"), asked("B")));
+		await swarm.call("swarm_post", { text: "news" }, "A");
+		expect(await swarm.call("swarm_read", { from: "@a" }, "B")).toContain("#3 @A\nnews");
+		expect(await swarm.call("swarm_read", { since: 2 }, "B")).toContain("#3 @A\nnews");
+		expect(swarm.board()?.reads.B).toBeUndefined();
+		expect(await swarm.call("swarm_read", {}, "B")).toContain("#1 @lead → @A");
+		expect(swarm.board()?.reads.B).toBe(3);
+	});
+});
+
+test("swarm_close asks for a rating only while `retro` is on", async () => {
+	const rated = plugin();
+	await rated.call("swarm_open", opening(asked("A")));
+	expect(rated.call("swarm_close", { finish: true })).rejects.toThrow("rate the swarm");
+	expect(rated.call("swarm_close", {})).rejects.toThrow("Pass `retire`");
+	const plain = plugin({ retro: false });
+	await plain.call("swarm_open", opening(asked("A")));
+	expect(await plain.call("swarm_close", { finish: true })).toContain("closed");
+	expect(plain.board()?.closed).toBeDefined();
+});
+
+describe("swarm_ambiguity", () => {
+	const ask = { request: "r", facts: [], answers: [] };
+
+	test("lists what is not settled, lowest first, by the configured mark", async () => {
+		const swarm = plugin({ settledAt: 0.5 });
+		swarm.omp.judge = async (_state, questions) =>
+			Object.fromEntries(questions.map(({ id }) => [id, { goal: 0.4, scope: 0.1, done: 0.55 }[id] ?? 0.9]));
+		const said = await swarm.call("swarm_ambiguity", { ...ask, extra: [{ id: "login", question: "Login?" }] });
+		expect(said.split("\n").map(line => line.slice(0, 13))).toEqual(["Settled 6/8.", "- scope 0.10:", "- goal 0.40: "]);
+		const confirmed = await swarm.call("swarm_ambiguity", { ...ask, confirmed: ["goal", "scope"] });
+		expect(confirmed).toBe("Settled 7/7. Write the plan.");
+	});
+
+	test("without a judge the model gets the questions instead", async () => {
+		const swarm = plugin();
+		swarm.omp.judge = async () => {
+			throw new Error("no key");
+		};
+		const said = await swarm.call("swarm_ambiguity", ask);
+		expect(said).toStartWith("Judge unavailable (no key).");
+		expect(said).toContain("- goal: ");
+	});
+
+	test("refuses an extra point with a taken id", () => {
+		const extra = [{ id: "goal", question: "?" }];
+		expect(plugin().call("swarm_ambiguity", { ...ask, extra })).rejects.toThrow('"goal" is already used');
+	});
+});

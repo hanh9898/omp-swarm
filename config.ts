@@ -1,0 +1,390 @@
+// Configuration of omp-swarm and the prompts built from it. Single values come
+// from omp's plugin settings (schema and defaults in package.json); lists and
+// texts from defaults.yml, overridden by the user's and the project's swarm.yml.
+
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+
+export interface DutyDef {
+	agent: string;
+	/** Role id of omp's `modelRoles`, without "@". Absent: the agent's own model. */
+	role?: string;
+	use: string;
+	first?: boolean;
+	per?: number;
+	from?: number;
+}
+
+export interface Lists {
+	duties: Record<string, DutyDef>;
+	helpers: Record<string, string>;
+	checks: Record<string, string>;
+	prompts: Record<"rating" | "brief" | "start" | "interview" | "extra", string> & {
+		rules: Record<string, string>;
+		parts: Record<string, string>;
+	};
+	keys: Record<string, string[]>;
+}
+
+export interface Values {
+	boardKey: string;
+	dismissKey: string;
+	statusLine: boolean;
+	maxMembers: number;
+	workspace: "auto" | "shared" | "own";
+	retro: boolean;
+	pingPongLimit: number;
+	quietMinutes: number;
+	postMaxChars: number;
+	readMaxChars: number;
+	settledAt: number;
+	judgeTimeoutSeconds: number;
+	maxInterviewRounds: number;
+	questionsPerForm: number;
+	maxExtraQuestions: number;
+	ratingTarget: number;
+	ratingFixes: number;
+}
+
+export interface Config {
+	values: Values;
+	lists: Lists;
+	warnings: string[];
+}
+
+export interface SettingSchema {
+	type: "string" | "number" | "boolean" | "enum";
+	default: string | number | boolean;
+	values?: string[];
+	min?: number;
+	max?: number;
+}
+
+export interface AgentInfo {
+	name: string;
+	description: string;
+}
+
+/** A chat role of omp's `modelRoles`; `model` is absent while the user has not configured it. */
+export interface RoleInfo {
+	id: string;
+	model?: string;
+	builtIn: boolean;
+}
+
+/** What the prompts need to know about the omp they run in. `agents` is absent when omp could not list them. */
+export interface HostFacts {
+	agents?: AgentInfo[];
+	roles: RoleInfo[];
+	/** omp's `task.maxConcurrency`; 0 is unlimited. */
+	maxConcurrency: number;
+}
+
+const DEFAULTS_FILE = join(import.meta.dir, "defaults.yml");
+
+// ─── Single values ──────────────────────────────────────────────────────────
+
+function settingProblem(value: unknown, schema: SettingSchema): string | undefined {
+	if (schema.type === "enum") {
+		return schema.values?.includes(value as string) ? undefined : `must be one of ${schema.values?.join(", ")}`;
+	}
+	if (typeof value !== schema.type || Number.isNaN(value)) return `must be a ${schema.type}`;
+	if (schema.min !== undefined && (value as number) < schema.min) return `must be at least ${schema.min}`;
+	if (schema.max !== undefined && (value as number) > schema.max) return `must be at most ${schema.max}`;
+	return undefined;
+}
+
+export function resolveValues(
+	schema: Record<string, SettingSchema>,
+	stored: Record<string, unknown>,
+): { values: Values; warnings: string[] } {
+	const values: Record<string, unknown> = {};
+	const warnings: string[] = [];
+	for (const [key, setting] of Object.entries(schema)) {
+		const value = stored[key];
+		const problem = value === undefined ? undefined : settingProblem(value, setting);
+		if (problem) warnings.push(`omp-swarm setting ${key} ${problem}; using ${JSON.stringify(setting.default)}`);
+		values[key] = value === undefined || problem ? setting.default : value;
+	}
+	return { values: values as unknown as Values, warnings };
+}
+
+// ─── Lists and texts ────────────────────────────────────────────────────────
+
+type YamlMap = Record<string, unknown>;
+
+interface Check {
+	ok(value: unknown): boolean;
+	want: string;
+}
+
+const TEXT: Check = { ok: value => typeof value === "string", want: "a string" };
+const FLAG: Check = { ok: value => typeof value === "boolean", want: "true or false" };
+const COUNT: Check = { ok: value => Number.isInteger(value) && (value as number) >= 1, want: "a whole number from 1" };
+const KEY_LIST: Check = {
+	ok: value => Array.isArray(value) && value.every(key => typeof key === "string" && key !== ""),
+	want: "a list of keys",
+};
+const DUTY_FIELDS: Record<string, Check> = { agent: TEXT, role: TEXT, use: TEXT, first: FLAG, per: COUNT, from: COUNT };
+const PROMPT_TEXTS = ["rating", "brief", "start", "interview", "extra"] as const;
+
+const isMap = (value: unknown): value is YamlMap =>
+	typeof value === "object" && value !== null && !Array.isArray(value);
+
+export const bareRole = (role: string): string => role.replace(/^@/, "");
+
+/**
+ * Merges layers of swarm.yml, lowest first. The first layer (defaults.yml)
+ * names every rule, part and key action there is; a later layer that names
+ * another one is told so. A wrong value loses only its own key.
+ */
+export function mergeLists(layers: { source: string; text: string | undefined }[]): {
+	lists: Lists;
+	warnings: string[];
+} {
+	const warnings: string[] = [];
+	const lists: Lists = {
+		duties: {},
+		helpers: {},
+		checks: {},
+		prompts: { rating: "", brief: "", start: "", interview: "", extra: "", rules: {}, parts: {} },
+		keys: {},
+	};
+	let defaults: Lists | undefined;
+	const known = (path: string): object => {
+		if (path === "keys") return defaults?.keys ?? {};
+		return (path === "prompts.rules" ? defaults?.prompts.rules : defaults?.prompts.parts) ?? {};
+	};
+
+	layers.forEach(({ source, text }, layer) => {
+		if (text === undefined) return;
+		const warn = (message: string): void => void warnings.push(`swarm.yml (${source}): ${message}`);
+		let parsed: unknown;
+		try {
+			parsed = Bun.YAML.parse(text);
+		} catch (error) {
+			warn(`not valid YAML, file ignored: ${error instanceof Error ? error.message : String(error)}`);
+			return;
+		}
+		if (parsed === null || parsed === undefined) return;
+		if (!isMap(parsed)) {
+			warn("must be a map, file ignored");
+			return;
+		}
+
+		/** Runs `each` for the entries of a map value; `null` clears `target`. */
+		const entries = (path: string, value: unknown, target: object, each: (key: string, value: unknown) => void) => {
+			if (value === null) for (const key of Object.keys(target)) Reflect.deleteProperty(target, key);
+			else if (!isMap(value)) warn(`${path} must be a map`);
+			else for (const [key, item] of Object.entries(value)) each(key, item);
+		};
+		/** One value per key. With `closed`, only keys the defaults have. */
+		const flat = <T>(path: string, value: unknown, target: Record<string, T>, check: Check, closed: boolean) =>
+			entries(path, value, target, (key, item) => {
+				if (closed && layer > 0 && !(key in known(path))) warn(`${path}.${key} is not known`);
+				else if (item === null) delete target[key];
+				else if (check.ok(item)) target[key] = item as T;
+				else warn(`${path}.${key} must be ${check.want}`);
+			});
+
+		for (const [section, value] of Object.entries(parsed)) {
+			if (section === "helpers" || section === "checks") flat(section, value, lists[section], TEXT, false);
+			else if (section === "keys") flat(section, value, lists.keys, KEY_LIST, true);
+			else if (section === "duties") {
+				entries(section, value, lists.duties, (id, duty) => {
+					if (duty === null) {
+						delete lists.duties[id];
+						return;
+					}
+					if (!isMap(duty)) {
+						warn(`duties.${id} must be a map`);
+						return;
+					}
+					const next: YamlMap = { ...lists.duties[id] };
+					for (const [field, item] of Object.entries(duty)) {
+						const check = DUTY_FIELDS[field];
+						if (!check) warn(`duties.${id}.${field} is not known`);
+						else if (item === null && field !== "agent") delete next[field];
+						else if (!check.ok(item)) warn(`duties.${id}.${field} must be ${check.want}`);
+						else next[field] = field === "role" ? bareRole(item as string) : item;
+					}
+					if (next.agent !== undefined) lists.duties[id] = { use: "", ...next } as DutyDef;
+					else if (!("agent" in duty)) warn(`duties.${id}.agent must be ${TEXT.want}`);
+				});
+			} else if (section === "prompts") {
+				entries(section, value, {}, (name, item) => {
+					if (name === "rules" || name === "parts") flat(`prompts.${name}`, item, lists.prompts[name], TEXT, true);
+					else if (!PROMPT_TEXTS.includes(name as (typeof PROMPT_TEXTS)[number])) warn(`prompts.${name} is not known`);
+					else if (item !== null && !TEXT.ok(item)) warn(`prompts.${name} must be ${TEXT.want}`);
+					else lists.prompts[name as (typeof PROMPT_TEXTS)[number]] = (item ?? "") as string;
+				});
+			} else warn(`${section} is not known`);
+		}
+		if (layer === 0) defaults = structuredClone(lists);
+	});
+
+	lists.keys = resolveKeys(lists.keys, message => warnings.push(`swarm.yml: ${message}`));
+	return { lists, warnings };
+}
+
+/** Key ids as omp reports them, each on one action only: the first in the table keeps it, `back` always has escape. */
+function resolveKeys(keys: Record<string, string[]>, warn: (message: string) => void): Record<string, string[]> {
+	const holder = new Map<string, string>([["escape", "back"]]);
+	const out: Record<string, string[]> = {};
+	for (const [action, list] of Object.entries({ ...keys, back: ["escape", ...(keys.back ?? [])] })) {
+		out[action] = [];
+		for (const raw of new Set(list)) {
+			// omp reports a capital letter as shift plus the letter.
+			const key = /^[A-Z]$/.test(raw) ? `shift+${raw.toLowerCase()}` : raw;
+			const held = holder.get(key);
+			if (held !== undefined && held !== action) warn(`keys.${action}: ${raw} is already used by keys.${held}`);
+			else {
+				holder.set(key, action);
+				out[action].push(key);
+			}
+		}
+	}
+	return out;
+}
+
+async function readText(path: string): Promise<string | undefined> {
+	try {
+		return await readFile(path, "utf8");
+	} catch {
+		return undefined;
+	}
+}
+
+export const defaultsText = (): Promise<string> => readFile(DEFAULTS_FILE, "utf8");
+export const userFile = (agentDir: string): string => join(agentDir, "swarm.yml");
+export const projectFile = (cwd: string): string => join(cwd, ".omp", "swarm.yml");
+
+/** Reads every layer again: an edit applies to the next command, tool call or board. */
+export async function loadConfig(cwd: string, agentDir: string, stored: Record<string, unknown>): Promise<Config> {
+	const user = userFile(agentDir);
+	const project = projectFile(cwd);
+	const [manifest, base, userText, projectText] = await Promise.all([
+		readFile(join(import.meta.dir, "package.json"), "utf8"),
+		defaultsText(),
+		readText(user),
+		// omp started in the folder that holds the agent directory: one file, not two layers.
+		project === user ? undefined : readText(project),
+	]);
+	const { values, warnings } = resolveValues(JSON.parse(manifest).omp.settings, stored);
+	const merged = mergeLists([
+		{ source: DEFAULTS_FILE, text: base },
+		{ source: user, text: userText },
+		{ source: project, text: projectText },
+	]);
+	return { values, lists: merged.lists, warnings: [...warnings, ...merged.warnings] };
+}
+
+// ─── Prompts ────────────────────────────────────────────────────────────────
+
+/** Replaces `{{name}}` in one pass: braces inside a value stay as they are. */
+export function fill(template: string, vars: Record<string, string>, warnings?: string[]): string {
+	return template.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_match, name: string) => {
+		const value = Object.hasOwn(vars, name) ? vars[name] : undefined;
+		if (value !== undefined) return value;
+		const warning = `prompts: {{${name}}} has no value`;
+		if (warnings && !warnings.includes(warning)) warnings.push(warning);
+		return "";
+	});
+}
+
+/** Agents tagged by the user in chat are named m1, m2, … and are in no list. */
+export const isTaggedAgent = (agent: string): boolean => /^m\d+$/.test(agent);
+
+export function agentExists(agent: string, agents: AgentInfo[] | undefined): boolean {
+	return !agents || isTaggedAgent(agent) || agents.some(known => known.name === agent);
+}
+
+/** The duties this omp can run. */
+export function usableDuties(lists: Lists, agents: AgentInfo[] | undefined): [string, DutyDef][] {
+	return Object.entries(lists.duties).filter(([, duty]) => agentExists(duty.agent, agents));
+}
+
+/** Most members that are not retired; 0 is unlimited. */
+export function memberLimit(values: Values, maxConcurrency: number): number {
+	const limits = [values.maxMembers, maxConcurrency].filter(limit => limit > 0);
+	return limits.length > 0 ? Math.min(...limits) : 0;
+}
+
+function howMany(duty: DutyDef): string {
+	const parts = [
+		duty.per && `one per ${duty.per} workers`,
+		duty.from && `from ${duty.from} workers up`,
+		duty.first && "goes first",
+	].filter(part => typeof part === "string");
+	return parts.join(", ") || "as needed";
+}
+
+const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
+const cell = (text: string): string => oneLine(text).replaceAll("|", "\\|");
+
+export function dutyTable(config: Config, agents: AgentInfo[] | undefined): string {
+	const duties = usableDuties(config.lists, agents);
+	const lines = ["| Duty | Use it for | How many | Agent | Role |", "|---|---|---|---|---|"];
+	for (const [id, duty] of duties) {
+		const role = duty.role ? `@${duty.role}` : "";
+		lines.push(`| ${cell(id)} | ${cell(duty.use)} | ${howMany(duty)} | ${cell(duty.agent)} | ${cell(role)} |`);
+	}
+	const helpers = Object.entries(config.lists.helpers);
+	if (helpers.length > 0) lines.push("", "Roles that serve a tool, not a member:");
+	for (const [role, text] of helpers) lines.push(`- @${bareRole(role)}: ${oneLine(text)}`);
+	const others = (agents ?? []).filter(agent => !duties.some(([, duty]) => duty.agent === agent.name));
+	if (others.length > 0) lines.push("", "Other agents you may use:");
+	for (const agent of others) lines.push(`- ${agent.name}: ${oneLine(agent.description)}`);
+	return lines.join("\n");
+}
+
+/** One line per model: the roles the duties use, and the user's own roles. */
+export function roster(lists: Lists, roles: RoleInfo[]): string {
+	const used = new Set(Object.values(lists.duties).flatMap(duty => (duty.role ? [duty.role] : [])));
+	const shown = roles.filter(role => used.delete(role.id) || !role.builtIn);
+	for (const id of used) shown.push({ id, builtIn: false });
+	if (!shown.some(role => role.model)) return "No roles configured: every member runs on its agent's default model.";
+	const byModel = Map.groupBy(shown, role => role.model ?? "not configured");
+	return [...byModel].map(([model, group]) => `${group.map(role => `@${role.id}`).join(", ")} = ${model}`).join("\n");
+}
+
+const capital = (text: string): string => text.charAt(0).toUpperCase() + text.slice(1);
+
+/** Every value a prompt can use, inner texts already filled. */
+function promptVars(config: Config, host: HostFacts): Record<string, string> {
+	const { values, lists, warnings } = config;
+	const { rating, brief, parts } = lists.prompts;
+	const limit = memberLimit(values, host.maxConcurrency);
+	const vars: Record<string, string> = {};
+	for (const [key, value] of Object.entries(values)) vars[key] = String(value);
+	vars.maxMembers = String(limit);
+	vars.boardHint = values.boardKey ? `\`${values.boardKey}\` or \`/swarm board\`` : "`/swarm board`";
+	vars.duties = dutyTable(config, host.agents);
+	vars.roles = roster(lists, host.roles);
+	vars.rating = fill(rating, vars, warnings);
+	vars.brief = fill(brief, vars, warnings);
+	const part = (name: string): string => fill(parts[name] ?? "", vars, warnings);
+	vars.memberLimit = limit > 0 ? part("memberLimit") : "";
+	vars.roundLimit = values.maxInterviewRounds > 0 ? part("roundLimit") : "";
+	vars.workspaceRule = part(`workspace${capital(values.workspace)}`);
+	vars.finishRule = part(values.retro ? "finishRated" : "finishPlain");
+	return vars;
+}
+
+/** The coordinator's rules, numbered, with the user's own text at the end. */
+export function rulesText(config: Config, host: HostFacts, vars = promptVars(config, host)): string {
+	const rules = Object.values(config.lists.prompts.rules).map(rule => fill(rule, vars, config.warnings).trim());
+	const numbered = rules.filter(rule => rule !== "").map((rule, i) => `${i + 1}. ${rule}`);
+	const extra = fill(config.lists.prompts.extra, vars, config.warnings).trim();
+	return [...numbered, ...(extra ? [extra] : [])].join("\n\n");
+}
+
+export function swarmPrompt(task: string, config: Config, host: HostFacts): string {
+	const vars = promptVars(config, host);
+	return fill(config.lists.prompts.start, { ...vars, rules: rulesText(config, host, vars), task }, config.warnings);
+}
+
+export function planPrompt(task: string, config: Config, host: HostFacts): string {
+	const vars = { ...promptVars(config, host), task: task || "Plan the work discussed in this conversation." };
+	return fill(config.lists.prompts.interview, vars, config.warnings);
+}
