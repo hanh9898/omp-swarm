@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadConfig } from "./config";
+import { defaultsText, loadConfig, mergeLists } from "./config";
 import * as store from "./store";
 import type { Entry, Member } from "./store";
 
@@ -85,6 +85,77 @@ describe("mentions", () => {
 	});
 });
 
+describe("namesIn", () => {
+	test("returns names as written and skips code", () => {
+		expect(store.namesIn("hi @Release, `@Checker`\n```\n@Parser\n```\n@fix1")).toEqual(["Release", "fix1"]);
+	});
+});
+
+describe("waitsFor", () => {
+	const board = (entries: Entry[]) => store.fold(lines(open(), ...entries))!;
+	const release = (after?: string[]): Entry => ({
+		t: "member",
+		ts: 1,
+		...member("Release", after ? { after } : {}),
+	});
+
+	test("waits for a member that has not handed over yet", () => {
+		const b = board([{ t: "member", ts: 1, ...member("Checker") }, release(["Checker"])]);
+		expect(store.waitsFor(b, b.members[1])).toEqual(["Checker"]);
+		expect(store.waitsFor(b, b.members[0])).toEqual([]);
+	});
+
+	test("a post that mentions the waiting member by name ends the wait, even in another case", () => {
+		const b = board([
+			{ t: "member", ts: 1, ...member("Checker") },
+			release(["Checker"]),
+			post("Checker", "done, @release can start"),
+		]);
+		expect(store.waitsFor(b, b.members[1])).toEqual([]);
+	});
+
+	test("a mention in code, through @all or a group does not end the wait", () => {
+		const b = board([
+			{ t: "member", ts: 1, ...member("Checker") },
+			{ t: "member", ts: 1, ...member("Other", { group: "Fix" }) },
+			release(["Checker"]),
+			post("Checker", "`@Release` and\n```\n@Release\n```"),
+			post("Checker", "@all @Fix"),
+		]);
+		expect(store.waitsFor(b, b.members[2])).toEqual(["Checker"]);
+	});
+
+	test("a retired member no longer holds anyone back", () => {
+		const b = board([
+			{ t: "member", ts: 1, ...member("Checker") },
+			release(["Checker"]),
+			{ t: "retire", ts: 2, name: "Checker", reason: "gone" },
+		]);
+		expect(store.waitsFor(b, b.members[1])).toEqual([]);
+	});
+
+	test("only posts up to upTo count", () => {
+		const b = board([
+			{ t: "member", ts: 1, ...member("Checker") },
+			release(["Checker"]),
+			post("Checker", "@Release go"),
+		]);
+		expect(store.waitsFor(b, b.members[1], 0)).toEqual(["Checker"]);
+		expect(store.waitsFor(b, b.members[1], 1)).toEqual([]);
+	});
+});
+
+describe("memberState", () => {
+	const m = { ...member("Release"), openedAt: 1 };
+
+	test("a member that waits for someone is waiting, not not started", () => {
+		expect(store.memberState(m, undefined, false, true)).toBe("waiting");
+		expect(store.memberState(m, undefined, false)).toBe("not started");
+		expect(store.memberState(m, "idle", false, true)).toBe("standing by");
+		expect(store.memberState(m, undefined, true, true)).toBe("standing by");
+	});
+});
+
 describe("BoardFile", () => {
 	test("notices a file that was cut and rewritten before the next look", () => {
 		const path = join(freshDir(), "board.jsonl");
@@ -112,6 +183,56 @@ describe("BoardFile", () => {
 		expect(file.refresh()).toBeUndefined();
 		store.append(path, open("second"));
 		expect(file.refresh()?.title).toBe("second");
+	});
+});
+
+describe("mergeLists", () => {
+	test("a user's key wins over a default one without a warning", async () => {
+		const { lists, warnings } = mergeLists([
+			{ source: "defaults", text: await defaultsText() },
+			{ source: "user", text: "keys:\n  zoom: [j]\n" },
+		]);
+		expect(lists.keys.zoom).toEqual(["j"]);
+		expect(lists.keys.down).toEqual(["down"]);
+		expect(warnings).toEqual([]);
+	});
+
+	test("two user keys that clash still warn", async () => {
+		const { lists, warnings } = mergeLists([
+			{ source: "defaults", text: await defaultsText() },
+			{ source: "user", text: "keys:\n  zoom: [x]\n  last: [x]\n" },
+		]);
+		expect(lists.keys.last).toEqual(["x"]);
+		expect(lists.keys.zoom).toEqual([]);
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]).toContain("keys.zoom: x is already used by keys.last");
+	});
+
+	test("an empty section changes nothing, while null still clears one entry", async () => {
+		const empty = mergeLists([
+			{ source: "defaults", text: await defaultsText() },
+			{
+				source: "user",
+				text: "helpers: null\nduties: null\nchecks: null\nkeys: null\nprompts:\n  rules: null\n  parts: null\n",
+			},
+		]);
+		expect(empty.warnings).toEqual([]);
+		expect(Object.keys(empty.lists.helpers).length).toBeGreaterThan(0);
+		expect(Object.keys(empty.lists.duties).length).toBeGreaterThan(0);
+		expect(Object.keys(empty.lists.checks).length).toBeGreaterThan(0);
+		expect(Object.keys(empty.lists.keys).length).toBeGreaterThan(0);
+		expect(Object.keys(empty.lists.prompts.rules).length).toBeGreaterThan(0);
+		expect(Object.keys(empty.lists.prompts.parts).length).toBeGreaterThan(0);
+
+		const cleared = mergeLists([
+			{ source: "defaults", text: await defaultsText() },
+			{ source: "user", text: "helpers:\n  judge: null\nkeys:\n  zoom: null\n" },
+		]);
+		expect(cleared.warnings).toEqual([]);
+		expect(cleared.lists.helpers.judge).toBeUndefined();
+		expect(cleared.lists.helpers.web).toBeDefined();
+		expect(cleared.lists.keys.zoom).toBeUndefined();
+		expect(cleared.lists.keys.down).toEqual(["j", "down"]);
 	});
 });
 

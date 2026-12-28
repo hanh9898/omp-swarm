@@ -35,6 +35,8 @@ export interface Member {
 	/** The member that checks this work; absent: @lead. */
 	checkedBy?: string;
 	checkout?: string;
+	/** Members that must hand over before this one starts. */
+	after?: string[];
 }
 
 export type Entry =
@@ -105,6 +107,21 @@ function endsMidLine(path: string): boolean {
 	}
 }
 
+/** The names written as @name in a text, as written. Code does not count. */
+export function namesIn(text: string): string[] {
+	const prose = text
+		.replace(
+			/(`{3,})[\s\S]*?(?:\1|(?![\s\S]))|^ {0,3}(~{3,})[^\n]*\n[\s\S]*?(?:^ {0,3}\2~*[ \t]*\r?$|(?![\s\S]))/gm,
+			" ",
+		)
+		.replace(/`[^`\n]*`/g, " ");
+	return [
+		...prose.matchAll(
+			/(?<![\p{L}\p{N}_@])@([a-z](?:[\w-]*\w)?)(?![\p{L}\p{N}_]|-[\p{L}\p{N}_]|\/[\p{L}\p{N}_])/giu,
+		),
+	].map(([, name]) => name);
+}
+
 /**
  * The names a text mentions. Code spans and blocks do not count, nor do
  * e-mail addresses and package scopes (`@scope/name`).
@@ -114,13 +131,7 @@ export function mentions(text: string, members: readonly (Member & { retired?: s
 	const unknown = new Set<string>();
 	const retired = new Set<string>();
 	const active = members.filter(member => member.retired === undefined);
-	const prose = text
-		.replace(
-			/(`{3,})[\s\S]*?(?:\1|(?![\s\S]))|^ {0,3}(~{3,})[^\n]*\n[\s\S]*?(?:^ {0,3}\2~*[ \t]*\r?$|(?![\s\S]))/gm,
-			" ",
-		)
-		.replace(/`[^`\n]*`/g, " ");
-	for (const [, name] of prose.matchAll(/(?<![\p{L}\p{N}_@])@([a-z](?:[\w-]*\w)?)(?![\p{L}\p{N}_]|-[\p{L}\p{N}_]|\/[\p{L}\p{N}_])/giu)) {
+	for (const name of namesIn(text)) {
 		const wanted = name.toLowerCase();
 		const named = members.find(member => member.name.toLowerCase() === wanted);
 		const group = active.filter(member => member.group?.toLowerCase() === wanted);
@@ -303,15 +314,38 @@ export function pingPong(posts: readonly Post[], limit: number): [string, string
 	return count >= limit ? [pair[0], pair[1]] : undefined;
 }
 
-export type MemberState = "active" | "standing by" | "paused" | "stopped" | "not started" | "retired";
+/** Members `member` still waits for. A retired one no longer counts, nor does a mention through @all or a group. */
+export function waitsFor(board: Board, member: BoardMember, upTo = board.posts.length): string[] {
+	const waiting: string[] = [];
+	for (const name of member.after ?? []) {
+		const other = board.members.find(known => known.name === name);
+		if (other?.retired !== undefined) continue;
+		const handedOver = board.posts.some(
+			post =>
+				post.n <= upTo &&
+				post.from === name &&
+				namesIn(post.text).some(written => written.toLowerCase() === member.name.toLowerCase()),
+		);
+		if (!handedOver) waiting.push(name);
+	}
+	return waiting;
+}
+
+export type MemberState = "active" | "standing by" | "paused" | "stopped" | "not started" | "waiting" | "retired";
 
 /** `status` is the agent's status in omp's registry; absent while omp does not know the agent. */
-export function memberState(member: BoardMember, status: string | undefined, posted: boolean): MemberState {
+export function memberState(
+	member: BoardMember,
+	status: string | undefined,
+	posted: boolean,
+	waiting = false,
+): MemberState {
 	if (member.retired !== undefined) return "retired";
 	if (status === "running") return "active";
 	if (member.paused !== undefined) return "paused";
 	if (status === "aborted") return "stopped";
-	return status !== undefined || posted ? "standing by" : "not started";
+	if (status !== undefined || posted) return "standing by";
+	return waiting ? "waiting" : "not started";
 }
 
 /** Who has written to whom, as a Mermaid flowchart. Every member is a node from the start, so the picture keeps its shape. */

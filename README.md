@@ -26,12 +26,13 @@ While a swarm runs:
 - The main agent is the coordinator, `@lead`. It writes each member's assignment as a post, decides, and combines the result. It does no technical work itself.
 - Every member owns its own files or questions, and no two members edit the same file.
 - A member that is mentioned with `@Name` wakes up. `@all` wakes everybody. Members that finished sleep and use no tokens.
+- A member can wait for another member's result before it starts (`after`); it is spawned only when a post tells the coordinator it can start.
 - A verifier runs each member's check itself and sends problems back to the author.
 - When the work is done, the coordinator rates the swarm from 1 to 10 and says why.
 
 The latest post is shown under the composer while a swarm is open. `alt+x` hides that line until the next post.
 
-The board is saved with the session: `omp --resume` brings back all posts, and a mention wakes a member on the model it had.
+The board is saved with the session: `omp --resume` brings back all posts, and a mention wakes a member on the model it had. Leaving a session with `/new`, `/resume` or `/delete` while a member is still running asks first; the board stays with the old session.
 
 ## Is it faster?
 
@@ -65,7 +66,7 @@ One run each is not a benchmark. Use a swarm for work that is large, or that nee
 | `escape` | Back |
 | `q` | Close |
 
-The mouse works too. An approval that arrives while the board is open waits behind it: the bottom line tells you, and no key on the board answers it.
+The mouse works too. An approval that arrives while the board is open waits behind it: the bottom line tells you, and no key on the board answers it. Keys you set in `swarm.yml` win over these defaults.
 
 ## Settings
 
@@ -115,7 +116,7 @@ keys:
   close: [q, x]
 ```
 
-`role` is a name from `modelRoles` in your omp config, so models are set in one place. A duty without a role runs on the model of its agent type.
+`role` is a name from `modelRoles` in your omp config, so models are set in one place. A duty without a role runs on the model of its agent type. An empty section changes nothing; `null` removes an entry.
 
 omp keeps a subagent from thinking harder than the main agent. If `slow` is set to `xhigh` and you work at `high`, the verifier runs at `high`. Turn off `task.capEffortAtParent` in omp to change that.
 

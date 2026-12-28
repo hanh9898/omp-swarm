@@ -6,7 +6,7 @@
 
 import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { AgentRef } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type * as BoardView from "./board";
@@ -44,6 +44,7 @@ import {
 	type Post,
 	unreadPosts,
 	usedNames,
+	waitsFor,
 } from "./store";
 
 const PLUGIN = "omp-swarm";
@@ -212,6 +213,12 @@ const OPEN_PARAMS = {
 					done: string("Observable check that tells the work is finished: a command, a test, a rubric"),
 					checkedBy: string("Name of the member that checks it. Absent: @lead"),
 					checkout: string("Folder of its own copy, if it has one"),
+					after: {
+						type: "array",
+						items: { type: "string" },
+						description:
+							"Members whose result this one needs before it can start. Name the verifier when the result must be checked first. Leave out members that are already done",
+					},
 				},
 				required: ["name", "duty", "owns", "avoid", "done"],
 			},
@@ -282,6 +289,27 @@ const said = <T>(text: string, details?: T) => ({ content: [{ type: "text" as co
 const handle = (name: string): string => (name === LEAD ? "@lead" : `@${name}`);
 const message = (error: unknown): string =>
 	(error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim();
+
+/** Asks a yes/no question above any open overlay, such as the session picker. */
+async function confirmOverlay(
+	ctx: ExtensionContext,
+	view: typeof BoardView,
+	title: string,
+	body: string,
+): Promise<boolean> {
+	if (ctx.mode !== "tui") return ctx.ui.confirm(title, body);
+	return ctx.ui.custom<boolean>(
+		(_ui, _theme, _keybindings, done) => view.confirmView({ title, body, done }),
+		{ overlay: true },
+	);
+}
+
+/** Why a waiting member cannot be spawned yet, and how to unblock it. */
+function blockedReason(name: string, waiting: readonly string[]): string {
+	const targets = waiting.join(", ");
+	const done = waiting.length === 1 ? `If ${targets} is done already, ask it` : `If ${targets} are done already, ask them`;
+	return `Nothing was spawned. Leave out ${name}: it waits for ${targets}. A post tells you when it can start. ${done} to mention @${name}.`;
+}
 
 const NAME = /^[A-Z][A-Za-z0-9]{0,31}$/;
 /** Mentions with a meaning of their own, and folders omp and this plugin keep next to the agents' transcripts. */
@@ -405,23 +433,41 @@ export function register(
 	}
 
 	/** Wakes everyone the post mentions; the result says how that went, by outcome. */
-	async function announce({ n, from, to, text, unknown, retired }: Post): Promise<string[]> {
+	async function announce({ n, from, to, text, unknown, retired }: Post, board: Board): Promise<string[]> {
 		const hint =
 			from === MONITOR
 				? "The plugin wrote this post, not an agent: act on it, but do not answer it."
 				: "Answer on the board with swarm_post. Read earlier posts with swarm_read.";
 		const body = `Board post #${n} from ${handle(from)}: ${text}\n(${hint})`;
-		const outcomes = await Promise.all(to.map(async name => ({ name, how: await deliver(from, name, body) })));
-		const lines = [...Map.groupBy(outcomes, ({ how }) => how)].map(
-			([how, group]) => `${how}: ${group.map(({ name }) => (name === LEAD ? "lead" : name)).join(", ")}.`,
+		const outcomes = await Promise.all(
+			to.map(async name => {
+				const how = await deliver(from, name, body);
+				const member = board.members.find(known => known.name === name && known.retired === undefined);
+				const waiting = how === "Not started" && member ? waitsFor(board, member) : [];
+				return { name, how, waiting };
+			}),
 		);
+		const lines: string[] = [];
+		const byHow = new Map<string, string[]>();
+		for (const { name, how, waiting } of outcomes) {
+			if (waiting.length > 0) {
+				lines.push(`Not started yet: ${name} (waits for ${waiting.join(", ")}; it reads this when it starts).`);
+				continue;
+			}
+			const group = byHow.get(how) ?? [];
+			group.push(name === LEAD ? "lead" : name);
+			byHow.set(how, group);
+		}
+		for (const [how, group] of byHow) lines.push(`${how}: ${group.join(", ")}.`);
 		if (retired.length > 0) lines.push(`Retired: ${retired.join(", ")} (mention the replacement).`);
 		if (unknown.length > 0) lines.push(`Unknown: ${unknown.map(name => `@${name}`).join(", ")}.`);
 		return lines;
 	}
 
-	const monitorPost = async (path: string, text: string): Promise<void> =>
-		void (await announce(writePost(path, MONITOR, text).post));
+	const monitorPost = async (path: string, text: string): Promise<void> => {
+		const { post, board } = writePost(path, MONITOR, text);
+		await announce(post, board);
+	};
 
 	// ─── The main session ──────────────────────────────────────────────────
 
@@ -493,10 +539,14 @@ export function register(
 		const quietSince = Date.now() - quietMinutes * 60_000;
 		if ((board.posts.at(-1)?.ts ?? board.openedAt) > quietSince) return;
 		const posted = new Set(board.posts.map(post => post.from));
-		const states = board.members.map(member => ({
-			member,
-			state: memberState(member, registry().get(member.name)?.status, posted.has(member.name)),
-		}));
+		const states = board.members.map(member => {
+			const waiting = waitsFor(board, member);
+			return {
+				member,
+				waiting,
+				state: memberState(member, registry().get(member.name)?.status, posted.has(member.name), waiting.length > 0),
+			};
+		});
 		const names = (wanted: string) => states.filter(({ state }) => state === wanted).map(({ member }) => member.name);
 		if (names("active").length > 0) return;
 		// A resumed session stays quiet until its members work again, unless they were never spawned.
@@ -508,6 +558,12 @@ export function register(
 			["Never started", names("not started")],
 		] as const;
 		const details = lists.flatMap(([label, who]) => (who.length > 0 ? [`${label}: ${who.join(", ")}.`] : []));
+		const waiting = states.filter(({ state }) => state === "waiting");
+		if (waiting.length > 0) {
+			details.push(
+				`Waiting: ${waiting.map(({ member, waiting }) => `${member.name} (for ${waiting.join(", ")})`).join(", ")}.`,
+			);
+		}
 		await monitorPost(
 			currentPath(),
 			[
@@ -530,21 +586,42 @@ export function register(
 		refresh();
 	}
 
+	/**
+	 * Whether a compaction cut a turn in half. The last message decides when it is already
+	 * persisted; otherwise the compaction's first kept entry does. A compaction at the end of a
+	 * turn still sees the prompt in flight, but an aside there would start a turn nobody asked for.
+	 */
+	function compactionMidTurn(ctx: ExtensionContext, compaction?: { firstKeptEntryId?: string }): boolean {
+		const entries = ctx.sessionManager.getEntries();
+		for (let i = entries.length - 1; i >= 0; i--) {
+			const entry = entries[i];
+			if (entry.type !== "message") continue;
+			const message = entry.message;
+			if (message.role === "assistant") return message.stopReason === "toolUse";
+			if (message.role === "toolResult") return true;
+			break;
+		}
+		if (!compaction?.firstKeptEntryId) return false;
+		const kept = entries.find(entry => entry.type === "message" && entry.id === compaction.firstKeptEntryId);
+		return kept?.type === "message" && kept.message.role === "assistant" && kept.message.stopReason === "toolUse";
+	}
+
 	/** Puts the coordinator's rules back into the conversation after a compaction or a rewind. */
-	async function restoreRules(ctx: ExtensionContext): Promise<void> {
+	async function restoreRules(ctx: ExtensionContext, compaction?: { firstKeptEntryId?: string }): Promise<void> {
 		const session = ctx.sessionManager.getSessionId();
 		if (!openBoard()) {
 			ruledSession = undefined;
 			return;
 		}
 		const [config, host] = await Promise.all([readConfig(ctx.cwd), hostFacts(ctx.cwd)]);
+		const deliverAs = ctx.isIdle() || !compactionMidTurn(ctx, compaction) ? "nextTurn" : "aside";
 		pi.sendMessage(
 			{
 				customType: "omp-swarm-rules",
 				content: `Rules for running this swarm:\n\n${rulesText(config, host)}`,
 				display: false,
 			},
-			{ deliverAs: "nextTurn" },
+			{ deliverAs },
 		);
 		ruledSession = session;
 	}
@@ -581,7 +658,28 @@ export function register(
 			ctx.ui.notify(`${key} is already used by ${holder}. Change ${setting} in /settings${instead}.`, "warning");
 		}
 	});
-	pi.on("session_compact", async (_event, ctx) => {
+	pi.on("session_before_switch", async (event, ctx) => {
+		if (ctx.agent.kind !== "main" || event.reason === "fork" || !ctx.hasUI) return undefined;
+		const board = openBoard();
+		if (!board) return undefined;
+		const current = ctx.sessionManager.getSessionFile();
+		if (event.targetSessionFile && current && resolve(event.targetSessionFile) === resolve(current)) return undefined;
+		const running = board.members.filter(
+			member => member.retired === undefined && registry().get(member.name)?.status === "running",
+		);
+		if (running.length === 0) return undefined;
+		const leave = await confirmOverlay(
+			ctx,
+			view,
+			"The swarm is still working",
+			`Leave this session? omp stops ${running.map(({ name }) => name).join(", ")}. The board stays with this session.`,
+		);
+		return leave ? undefined : { cancel: true };
+	});
+	pi.on("session_compact", async (event, ctx) => {
+		if (ctx.agent.kind === "main") await restoreRules(ctx, event.compactionEntry);
+	});
+	pi.on("session_clear", async (_event, ctx) => {
 		if (ctx.agent.kind === "main") await restoreRules(ctx);
 	});
 	pi.on("session_switch", (_event, ctx) => (ctx.agent.kind === "main" ? startMain(ctx) : undefined));
@@ -627,6 +725,15 @@ export function register(
 				reason: `${taken} is already used in this session. Mention it to wake it, or open a member with another name.`,
 			};
 		}
+		const waitingMember = board.members.find(
+			member => member.name === event.spawnKey && member.retired === undefined,
+		);
+		if (waitingMember && !registry().get(waitingMember.name)) {
+			const waiting = waitsFor(board, waitingMember);
+			if (waiting.length > 0) {
+				return { block: true, reason: blockedReason(waitingMember.name, waiting) };
+			}
+		}
 		const role = board.members.find(
 			member => member.name === event.spawnKey && member.retired === undefined,
 		)?.role;
@@ -641,6 +748,19 @@ export function register(
 		if (event.toolName !== "task" || ctx.agent.kind !== "main") return undefined;
 		const board = openBoard();
 		if (!board) return undefined;
+		const asked = event.input as Record<string, unknown>;
+		const names = Array.isArray(asked.tasks)
+			? asked.tasks.map(item => (item as Record<string, unknown> | undefined)?.name)
+			: [asked.name];
+		for (const name of names) {
+			if (typeof name !== "string") continue;
+			const member = board.members.find(known => known.name === name && known.retired === undefined);
+			if (!member || registry().get(name)) continue;
+			const waiting = waitsFor(board, member);
+			if (waiting.length > 0) {
+				return { block: true, reason: blockedReason(name, waiting) };
+			}
+		}
 		// `effort` would override the thinking level of the member's role.
 		let changed = false;
 		const withoutEffort = (item: Record<string, unknown>): Record<string, unknown> => {
@@ -649,7 +769,7 @@ export function register(
 			const { effort: _effort, ...rest } = item;
 			return rest;
 		};
-		const input = withoutEffort(event.input as Record<string, unknown>);
+		const input = withoutEffort(asked);
 		const tasks = Array.isArray(input.tasks) ? { tasks: input.tasks.map(withoutEffort) } : {};
 		return changed ? { input: { ...input, ...tasks } } : undefined;
 	});
@@ -709,7 +829,7 @@ export function register(
 		const memberNames = new Set([...(board?.members ?? []), ...asked].map(member => member.name.toLowerCase()));
 		const groups = new Set(active.map(member => member.group?.toLowerCase()));
 
-		for (const { name, group, checkedBy, ...rest } of asked) {
+		for (const { name, group, checkedBy, after: askedAfter, ...rest } of asked) {
 			const key = name.toLowerCase();
 			if (!NAME.test(name) || RESERVED.includes(key)) {
 				errors.push(`"${name}" cannot be a name: use CamelCase letters and digits, and none of omp's own names.`);
@@ -729,6 +849,15 @@ export function register(
 				errors.push(`${name}: checkedBy must name another member, not "${checkedBy}".`);
 			}
 
+			const after: string[] = [];
+			for (const raw of Array.isArray(askedAfter) ? askedAfter : []) {
+				const written = String(raw);
+				const named = names.get(written.replace(/^@/, "").toLowerCase());
+				if (!named || named === name) {
+					errors.push(`${name}: after must name other members, not "${written}".`);
+				} else if (!after.includes(named)) after.push(named);
+			}
+
 			const duty = duties[rest.duty];
 			if (!duty) errors.push(`${name}: no duty "${rest.duty}". Duties: ${Object.keys(duties).join(", ")}.`);
 			// An agent type the user picked keeps its own model: the duty's role would replace it.
@@ -744,7 +873,33 @@ export function register(
 			} else if (role && !pi.pi.settings.getModelRoles()[role]) {
 				notes.push(`@${role} is not configured: ${name} runs on the default model of agent "${agent}".`);
 			}
-			members.push({ ...rest, name, agent, role, group, checkedBy: checks });
+			members.push({ ...rest, name, agent, role, group, checkedBy: checks, ...(after.length > 0 ? { after } : {}) });
+		}
+
+		const afterOf = new Map<string, string[]>();
+		for (const member of [...active, ...members]) {
+			if (member.after?.length) afterOf.set(member.name, member.after);
+		}
+		const cycles: string[][] = [];
+		const mark = new Map<string, "visiting" | "done">();
+		const chain: string[] = [];
+		const visit = (node: string): void => {
+			const state = mark.get(node);
+			if (state === "visiting") {
+				cycles.push([...chain.slice(chain.indexOf(node)), node]);
+				return;
+			}
+			if (state === "done") return;
+			mark.set(node, "visiting");
+			chain.push(node);
+			for (const next of afterOf.get(node) ?? []) visit(next);
+			chain.pop();
+			mark.set(node, "done");
+		};
+		for (const member of [...active, ...members]) visit(member.name);
+		for (const cycle of cycles) {
+			const first = cycle.find(name => members.some(member => member.name === name)) ?? cycle[0];
+			errors.push(`${first}: after goes in a circle (${cycle.join(" → ")}).`);
 		}
 
 		const limit = memberLimit(config.values, host.maxConcurrency);
@@ -777,22 +932,77 @@ export function register(
 			if (!board) append(path, { t: "open", ts, title, task });
 			// All members first: a brief mentions members that come later in the list.
 			for (const member of members) append(path, { t: "member", ts, ...member });
-			for (const { name, owns, avoid, done, checkout, checkedBy } of members) {
+			const waiters = new Map<string, string[]>();
+			for (const member of members) {
+				for (const target of member.after ?? []) {
+					const list = waiters.get(target) ?? [];
+					list.push(member.name);
+					waiters.set(target, list);
+				}
+			}
+			for (const { name, owns, avoid, done, checkout, checkedBy, after } of members) {
 				const lines = [`@${name} You own: ${owns}`, `Do not touch: ${avoid}`, `Done when: ${done}`];
 				if (checkout) lines.push(`Work in: ${checkout}`);
 				lines.push(`When done, mention: @${checkedBy ?? "lead"}`);
+				if (after?.length) lines.push(`You start after: ${after.join(", ")}.`);
+				const waiting = waiters.get(name);
+				if (waiting?.length) {
+					lines.push(
+						`Waiting for you: ${waiting.join(", ")}. Mention it as soon as what it needs is ready, not before: that starts it.`,
+					);
+				}
 				append(path, { t: "post", ts: Date.now(), uid: randomUUID(), from: LEAD, text: lines.join("\n") });
+			}
+			const openedBoard = load(path);
+			const last = openedBoard?.posts.length ?? 0;
+			const first = last - members.length + 1;
+			const openedNames = new Set(members.map(member => member.name));
+			const existing = new Map<string, string[]>();
+			for (const member of members) {
+				for (const target of member.after ?? []) {
+					if (openedNames.has(target)) continue;
+					const list = existing.get(target) ?? [];
+					list.push(member.name);
+					existing.set(target, list);
+				}
+			}
+			for (const [target, list] of existing) {
+				const { post, board: after } = writePost(
+					path,
+					LEAD,
+					`@${target} ${list.join(", ")} ${list.length === 1 ? "waits" : "wait"} for you. Mention it as soon as what it needs is ready, not before: that starts it.`,
+				);
+				await announce(post, after);
 			}
 			Object.assign(lead, { stopped: false, reminded: false });
 			refresh();
 
-			const last = load(path)?.posts.length ?? 0;
-			const first = last - members.length + 1;
-			const lines = [
-				`Posted ${members.length === 1 ? `brief #${last}` : `briefs #${first} to #${last}`}. Now spawn them with the task tool, using these exact names and agent types.`,
-				...members.map(({ name, agent, role }) => `- ${name}: agent ${agent}${role ? ` (@${role}, set for you)` : ""}`),
-				...notes,
-			];
+			const openedMembers = new Map((openedBoard?.members ?? []).map(member => [member.name, member]));
+			const waitingFor = new Map(
+				members.map(member => {
+					const known = openedMembers.get(member.name);
+					return [member.name, openedBoard && known ? waitsFor(openedBoard, known) : []] as const;
+				}),
+			);
+			const ready = members.filter(member => (waitingFor.get(member.name) ?? []).length === 0);
+			const waiting = members.filter(member => (waitingFor.get(member.name) ?? []).length > 0);
+			const lines = [`Posted ${members.length === 1 ? `brief #${last}` : `briefs #${first} to #${last}`}.`];
+			if (ready.length > 0) {
+				lines[0] += " Now spawn them with the task tool, using these exact names and agent types.";
+				lines.push(
+					...ready.map(({ name, agent, role }) => `- ${name}: agent ${agent}${role ? ` (@${role}, set for you)` : ""}`),
+				);
+			}
+			if (waiting.length > 0) {
+				lines.push("Do not spawn these yet. A post tells you when each one can start:");
+				lines.push(
+					...waiting.map(
+						({ name, agent, role }) =>
+							`- ${name}: agent ${agent}${role ? ` (@${role}, set for you)` : ""}, after ${(waitingFor.get(name) ?? []).join(", ")}`,
+					),
+				);
+			}
+			lines.push(...notes);
 			const session = ctx.sessionManager.getSessionId();
 			if (ruledSession !== session) {
 				ruledSession = session;
@@ -825,6 +1035,15 @@ export function register(
 				throw new Error("Post too long: put details in a file and post its path.");
 			}
 			const { post, board } = writePost(path, from, text);
+			for (const member of board.members) {
+				if (member.retired !== undefined || registry().get(member.name)) continue;
+				if (waitsFor(board, member, post.n - 1).length === 0) continue;
+				if (waitsFor(board, member, post.n).length > 0) continue;
+				await monitorPost(
+					path,
+					`@lead ${member.name} can start: everyone it waits for has handed over. Spawn it now with task (agent ${member.agent}).`,
+				);
+			}
 			const pair = pingPong(board.posts, pingPongLimit);
 			let outcome: string[];
 			if (pair) {
@@ -833,7 +1052,7 @@ export function register(
 					await monitorPost(path, `@lead ${a} and ${b} have exchanged ${pingPongLimit} posts; decide.`);
 				}
 				outcome = [`${b} was not woken: you two have exchanged ${pingPongLimit} posts, so @lead decides. End your turn.`];
-			} else outcome = await announce(post);
+			} else outcome = await announce(post, board);
 			if (from === LEAD) refresh();
 			return said<PostDetails>(
 				[`Post #${post.n}.`, ...(outcome.length > 0 ? outcome : ["Nobody was mentioned, so nobody was woken."])].join(" "),
@@ -907,8 +1126,15 @@ export function register(
 					member.role && `@${member.role}`,
 					member.checkedBy && `checked by @${member.checkedBy}`,
 				].filter(Boolean);
-				const state = memberState(member, registry().get(member.name)?.status, posted.has(member.name));
-				return `- @${member.name} (${about.join(", ")}): ${state}`;
+				const waiting = waitsFor(board, member);
+				const state = memberState(
+					member,
+					registry().get(member.name)?.status,
+					posted.has(member.name),
+					waiting.length > 0,
+				);
+				const label = state === "waiting" ? `waiting for ${waiting.join(", ")}` : state;
+				return `- @${member.name} (${about.join(", ")}): ${label}`;
 			});
 			return said([...lines, `Members:\n${members.join("\n")}`].join("\n\n"));
 		},
@@ -957,6 +1183,17 @@ export function register(
 			stopJobs(ctx, stopped);
 			refresh();
 			const lines = members.length > 0 ? [`Retired: ${members.map(({ name }) => name).join(", ")}.`] : [];
+			if (!finish && members.length > 0) {
+				const after = load(path);
+				if (after) {
+					for (const member of after.members) {
+						if (member.retired !== undefined || registry().get(member.name)) continue;
+						if (waitsFor(board, member).length > 0 && waitsFor(after, member).length === 0) {
+							lines.push(`Can start now: ${member.name}. Spawn it with task.`);
+						}
+					}
+				}
+			}
 			if (finish) lines.push("The swarm is closed.");
 			return said(lines.join(" "));
 		},
@@ -1032,11 +1269,28 @@ export function register(
 		if (ctx.mode !== "tui") await turn;
 	}
 
-	/** Cancels the running jobs of the named members. */
+	/** Cancels the running jobs of the named members, and stops members that are still running without one. */
 	function stopJobs(ctx: ExtensionContext, names: readonly string[]): void {
 		const wanted = new Set(names);
+		const cancelled = new Set<string>();
 		for (const job of ctx.getAsyncJobSnapshot()?.running ?? []) {
-			if (wanted.has(job.id) || (job.agentId !== undefined && wanted.has(job.agentId))) ctx.cancelAsyncJob(job.id);
+			if (wanted.has(job.id) || (job.agentId !== undefined && wanted.has(job.agentId))) {
+				ctx.cancelAsyncJob(job.id);
+				cancelled.add(job.id);
+				if (job.agentId !== undefined) cancelled.add(job.agentId);
+			}
+		}
+		for (const name of wanted) {
+			if (cancelled.has(name)) continue;
+			const ref = registry().get(name);
+			if (ref?.status !== "running" || !ref.session) continue;
+			try {
+				void ref.session.abort().catch(error => {
+					pi.logger.warn("omp-swarm: could not stop a member", { name, error: String(error) });
+				});
+			} catch (error) {
+				pi.logger.warn("omp-swarm: could not stop a member", { name, error: String(error) });
+			}
 		}
 	}
 

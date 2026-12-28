@@ -151,6 +151,8 @@ export function mergeLists(layers: { source: string; text: string | undefined }[
 		keys: {},
 	};
 	let defaults: Lists | undefined;
+	/** The last layer that set each key action; 0 is the defaults. */
+	const keyLayers: Record<string, number> = {};
 	const known = (path: string): object => {
 		if (path === "keys") return defaults?.keys ?? {};
 		return (path === "prompts.rules" ? defaults?.prompts.rules : defaults?.prompts.parts) ?? {};
@@ -172,24 +174,34 @@ export function mergeLists(layers: { source: string; text: string | undefined }[
 			return;
 		}
 
-		/** Runs `each` for the entries of a map value; `null` clears `target`. */
+		/** Runs `each` for the entries of a map value; an empty section changes nothing. */
 		const entries = (path: string, value: unknown, target: object, each: (key: string, value: unknown) => void) => {
-			if (value === null) for (const key of Object.keys(target)) Reflect.deleteProperty(target, key);
-			else if (!isMap(value)) warn(`${path} must be a map`);
+			if (value === null) return;
+			if (!isMap(value)) warn(`${path} must be a map`);
 			else for (const [key, item] of Object.entries(value)) each(key, item);
 		};
 		/** One value per key. With `closed`, only keys the defaults have. */
-		const flat = <T>(path: string, value: unknown, target: Record<string, T>, check: Check, closed: boolean) =>
+		const flat = <T>(
+			path: string,
+			value: unknown,
+			target: Record<string, T>,
+			check: Check,
+			closed: boolean,
+			layers?: Record<string, number>,
+		) =>
 			entries(path, value, target, (key, item) => {
 				if (closed && layer > 0 && !(key in known(path))) warn(`${path}.${key} is not known`);
-				else if (item === null) delete target[key];
-				else if (check.ok(item)) target[key] = item as T;
-				else warn(`${path}.${key} must be ${check.want}`);
+				else if (item === null) {
+					delete target[key];
+					if (layers) delete layers[key];
+				} else if (check.ok(item)) {
+					target[key] = item as T;
+					if (layers) layers[key] = layer;
+				} else warn(`${path}.${key} must be ${check.want}`);
 			});
-
 		for (const [section, value] of Object.entries(parsed)) {
 			if (section === "helpers" || section === "checks") flat(section, value, lists[section], TEXT, false);
-			else if (section === "keys") flat(section, value, lists.keys, KEY_LIST, true);
+			else if (section === "keys") flat("keys", value, lists.keys, KEY_LIST, true, keyLayers);
 			else if (section === "duties") {
 				entries(section, value, lists.duties, (id, duty) => {
 					if (duty === null) {
@@ -223,22 +235,38 @@ export function mergeLists(layers: { source: string; text: string | undefined }[
 		if (layer === 0) defaults = structuredClone(lists);
 	});
 
-	lists.keys = resolveKeys(lists.keys, message => warnings.push(`swarm.yml: ${message}`));
+	lists.keys = resolveKeys(lists.keys, keyLayers, message => warnings.push(`swarm.yml: ${message}`));
 	return { lists, warnings };
 }
 
-/** Key ids as omp reports them, each on one action only: the first in the table keeps it, `back` always has escape. */
-function resolveKeys(keys: Record<string, string[]>, warn: (message: string) => void): Record<string, string[]> {
+/**
+ * Key ids as omp reports them, each on one action only: a key the user set wins over a default one without a
+ * warning, two user keys that clash warn, and `back` always has escape.
+ */
+function resolveKeys(
+	keys: Record<string, string[]>,
+	layers: Record<string, number>,
+	warn: (message: string) => void,
+): Record<string, string[]> {
 	const holder = new Map<string, string>([["escape", "back"]]);
 	const out: Record<string, string[]> = {};
-	for (const [action, list] of Object.entries({ ...keys, back: ["escape", ...(keys.back ?? [])] })) {
-		out[action] = [];
+	const actions = Object.entries({ ...keys, back: ["escape", ...(keys.back ?? [])] });
+	for (const [action] of actions) out[action] = [];
+	// User layers first, so their keys win; the same layer keeps the table's order.
+	const ordered = actions
+		.map(([action, list], at) => ({ action, list, at, layer: layers[action] ?? 0 }))
+		.sort((a, b) => b.layer - a.layer || a.at - b.at);
+	for (const { action, list, layer } of ordered) {
 		for (const raw of new Set(list)) {
 			// omp reports a capital letter as shift plus the letter.
 			const key = /^[A-Z]$/.test(raw) ? `shift+${raw.toLowerCase()}` : raw;
 			const held = holder.get(key);
-			if (held !== undefined && held !== action) warn(`keys.${action}: ${raw} is already used by keys.${held}`);
-			else {
+			if (held !== undefined && held !== action) {
+				// A default key the user took over is dropped without a warning.
+				if (layer > 0 || (layers[held] ?? 0) === 0) {
+					warn(`keys.${action}: ${raw} is already used by keys.${held}`);
+				}
+			} else {
 				holder.set(key, action);
 				out[action].push(key);
 			}

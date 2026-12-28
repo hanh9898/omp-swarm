@@ -4,6 +4,7 @@
 # Write or uncomment only what you change, with the names of the maps it is in:
 #   - a map is merged key by key, a text or a list replaces the whole value;
 #   - null removes an entry.
+#   - an empty section changes nothing.
 # {{name}} is filled in when a prompt is sent.
 
 # What members do. Add an entry to add a duty.
@@ -87,7 +88,7 @@ prompts:
 
       {{duties}}
     spawn: |-
-      Call `swarm_open` first and wait for its result. Its posts are the whole briefs: do not repeat them. Then make ONE `task` call with the same names and agent types and `wake: "all"`. Its shared context is exactly the text below, and each member's task is only "Do the assignment on the board addressed to @<Name>." Duties marked "goes first" get their own `task` call, and you wait for their post before you spawn the others. Pass `agent` or `role` to `swarm_open` only when the user asked for something else for that member. Never pass `model`, `effort` or `isolated` to `task`. After spawning, tell the user who owns what in one short list, say the board opens with {{boardHint}}, and end your turn. Never call `wait` while a swarm is open: posts, mentions and task results wake you on their own; when woken, read the board, act, and end your turn. Shared context:
+      Call `swarm_open` first and wait for its result. Its posts are the whole briefs: do not repeat them. Then make ONE `task` call with the same names and agent types and `wake: "all"`. Its shared context is exactly the text below, and each member's task is only "Do the assignment on the board addressed to @<Name>." A member that needs another member's result before it can start gets that name in "after"; do the same with a duty marked "goes first" for everyone who uses its result. Do not spawn it until a post tells you it can start. The member it waits for starts it by mentioning it; do not route the handover through yourself. Pass `agent` or `role` to `swarm_open` only when the user asked for something else for that member. On each `task` item, `solutionSpace` says in a few words how open that member's own piece is; give each member its own words, never copy an example or use the same phrase for several members. Never pass `model`, `effort` or `isolated` to `task`. After spawning, tell the user who owns what in one short list, say the board opens with {{boardHint}}, and end your turn. Never call `wait` while a swarm is open: posts, mentions and task results wake you on their own; when woken, read the board, act, and end your turn. Shared context:
 
       <context>
       {{brief}}
@@ -97,8 +98,9 @@ prompts:
       ends without posting; each done post wakes it. It runs the check itself in the author's copy, quotes the command
       and its output, rejects tests that were skipped, mocked or weakened, and posts problems to the author, or
       `#<n> OK` with no mention. The author fixes and mentions it again. After the last piece it runs the whole check
-      once and posts the result to @lead. With no verifier, each member runs its own check and you run the whole check
-      once. UI work also needs someone to look at screenshots.
+      once and posts the result to @lead and to every member that waits for it: that mention starts them. With no
+      verifier, each member runs its own check and you run the whole check once. UI work also needs someone to look at
+      screenshots.
     workspace: "{{workspaceRule}}"
     replace: >-
       Members that finish sleep at no cost: wake one with a mention instead of adding a new one, and retire it when it
@@ -113,8 +115,9 @@ prompts:
     post addressed to you is your whole assignment. If a plan is shown to you, it is background: you are not the
     coordinator. Post only a question that blocks you, a change another member relies on, or done (what changed, the
     check you ran, its output), and mention whoever must act with @Name. No thanks, no OK, no progress reports. Scratch
-    files go to the temp folder, not the project. Your final message is one line: `Done, see #<n>`. A mention wakes you
-    again.
+    files go to the temp folder, not the project. When nothing is left to do until someone else posts, end your turn: a
+    mention wakes you. Never use sleep or repeated reads to wait for others; use wait only for a command you started
+    yourself. Your final message is one line: `Done, see #<n>`. A mention wakes you again.
 
   # /swarm <task>
   start: |-
@@ -157,7 +160,7 @@ prompts:
     3. While a point is not settled, ask with ONE `ask` form of at most {{questionsPerForm}} questions about the lowest points. Give each question suggested options with what each one leads to, and preselect the one you recommend. Set each option's value to its visible text, so the answers come back in the user's words. Every form also has `<label><input type="checkbox" name="enough" value="yes"> Enough questions: write the plan with your suggestions</label>`, translated for the user.
     4. Dig into the answers: when one is vague or contradicts another, ask again about exactly that; do not accept it as it is. A point that was asked twice and is still low gets no more open questions: write the one reading you will build, ask the user to confirm or correct it, and pass its id in `confirmed`. Repeat steps 2 and 3 until every point is settled or the user picks "enough". {{roundLimit}}
     5. Before you write the plan, show one form that reads everything back: one line per point, "I understood: …", with the options "Right" and "Change". Skip it when the user picked "enough". Points left open by "enough" or the round limit go into the plan's assumptions by name.
-    6. Decide the split yourself; do not ask the user about it. If the work does not divide into at least two independent pieces, write a normal plan without a `## Swarm` section, say why in one sentence, and skip step 7. If it does, write the plan in plan mode's own format and end it with a `## Swarm` section: the table `Name | Group | Duty | Role | Owns | Must not touch | Done when | Checked by` (write the role as `@role`, never a model name; the coordinator is not in the table) and the order of dependencies. {{memberLimit}} Pieces never edit the same file or answer the same question. Do not copy swarm rules into the plan. The first step of the plan's approach is, word for word: "Main session only: run this plan as a swarm. Before anything else, including the todo list, call `swarm_open` with the table in `## Swarm`. Its result holds the running rules, which replace step-by-step execution. If `swarm_open` does not exist, do the steps yourself in order."
+    6. Decide the split yourself; do not ask the user about it. If the work does not divide into at least two independent pieces, write a normal plan without a `## Swarm` section, say why in one sentence, and skip step 7. If it does, write the plan in plan mode's own format and end it with a `## Swarm` section: the table `Name | Group | Duty | Role | Owns | Must not touch | After | Done when | Checked by` (write the role as `@role`, never a model name; the coordinator is not in the table) and the order of dependencies. {{memberLimit}} Pieces never edit the same file or answer the same question. Do not copy swarm rules into the plan. The first step of the plan's approach is, word for word: "Main session only: run this plan as a swarm. Before anything else, including the todo list, call `swarm_open` with the table in `## Swarm`. Its result holds the running rules, which replace step-by-step execution. If `swarm_open` does not exist, do the steps yourself in order."
     7. Before you present the plan, answer this about the split: "{{rating}}" Below {{ratingTarget}}, change the split by your own answer, at most {{ratingFixes}} time(s). Write one line `Swarm rating: <n>/10: <why>` in the `## Swarm` section. Then present the plan.
 
   # Your own text, added after the rules.

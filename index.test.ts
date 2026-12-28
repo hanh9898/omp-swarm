@@ -181,11 +181,12 @@ describe("configuration", () => {
 			{ source: "defaults", text: await defaultsText() },
 			{ source: "user", text },
 		]);
-		expect(lists.keys.zoom).toEqual(["w"]);
-		expect(lists.keys.last).toEqual(["shift+g"]);
+		expect(lists.keys.zoom).toEqual(["j", "shift+g", "w"]);
+		expect(lists.keys.last).toEqual([]);
+		expect(lists.keys.down).toEqual(["down"]);
 		expect(lists.keys.back).toEqual(["escape"]);
 		expect(lists.keys.up).toEqual([]);
-		expect(warnings).toHaveLength(3);
+		expect(warnings).toHaveLength(1);
 	});
 
 	test("the default prompts have no blanks left, and the task is not a template", async () => {
@@ -260,10 +261,17 @@ interface Swarm {
 		select(title: unknown, options: unknown): Promise<string | undefined>;
 		confirm(title: unknown, body: unknown): Promise<boolean>;
 		editor(title: unknown, text: string): Promise<string | undefined>;
+		custom<T>(
+			factory: (ui: unknown, theme: unknown, keybindings: unknown, done: (result: T) => void) => unknown,
+			options?: unknown,
+		): Promise<T>;
 		notifications: { text: string; level?: string }[];
 	};
 	setOpenScreen(fn: (ctx: ExtensionContext, options: unknown) => Promise<void>): void;
 	setSendUserMessage(fn: (text: string) => Promise<void>): void;
+	view: {
+		confirmView(options: { title: string; body: string; done(answer: boolean): void }): unknown;
+	};
 	ctx(id?: string, more?: Record<string, unknown>): ExtensionContext;
 	board(): Board | undefined;
 	call(tool: string, params: unknown, as?: string): Promise<string>;
@@ -299,6 +307,9 @@ function plugin(settings: Record<string, unknown> = {}): Swarm {
 		select: async () => undefined,
 		confirm: async () => true,
 		editor: async (_title, text) => text,
+		custom: async () => {
+			throw new Error("custom UI not stubbed");
+		},
 		notifications,
 	};
 	let openScreen = async (_ctx: ExtensionContext, _options: unknown) => {};
@@ -345,15 +356,19 @@ function plugin(settings: Record<string, unknown> = {}): Swarm {
 		REFRESH_MS: 500,
 		createFeed: () => ({ refresh() {}, board: () => load(path) }),
 		openScreen: (c: ExtensionContext, o: unknown) => openScreen(c, o),
-	} as never;
-	register(pi, omp, view, { boardKey: "", dismissKey: "" });
+		confirmView: (options: { title: string; body: string; done(answer: boolean): void }) => {
+			options.done(false);
+			return {};
+		},
+	};
+	register(pi, omp, view as never, { boardKey: "", dismissKey: "" });
 
 	const ctx = (id = LEAD, more: Record<string, unknown> = {}) =>
 		({
 			agent: { kind: id === LEAD ? "main" : "sub", id },
 			cwd: dir,
 			mode: "print",
-			sessionManager: { getSessionId: () => "s1" },
+			sessionManager: { getSessionId: () => "s1", getSessionFile: () => sessionFile, getEntries: () => [] },
 			isIdle: () => true,
 			ui,
 			setInterval: () => 1,
@@ -384,6 +399,7 @@ function plugin(settings: Record<string, unknown> = {}): Swarm {
 		setSendUserMessage: fn => {
 			sendUserMessage = fn;
 		},
+		view,
 		ctx,
 		board: () => load(path),
 		call: async (tool, params, as = LEAD) => {
@@ -514,6 +530,294 @@ describe("spawning members", () => {
 		];
 		expect(lastModel(entries)).toEqual({ model: "a/picked", level: "low" });
 		expect(lastModel([])).toEqual({ model: undefined, level: undefined });
+	});
+});
+
+describe("switching sessions", () => {
+	const leave = (swarm: Swarm, event: Record<string, unknown>, more: Record<string, unknown> = {}) =>
+		swarm.emit(
+			"session_before_switch",
+			{ type: "session_before_switch", ...event },
+			swarm.ctx(LEAD, { hasUI: true, ...more }),
+		);
+
+	test("asks before leaving a session whose members are running", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("Parser"), asked("Store")));
+		swarm.agents.set("Parser", { id: "Parser", status: "running" });
+		swarm.agents.set("Store", { id: "Store", status: "idle" });
+		const prompts: unknown[] = [];
+		swarm.ui.confirm = async (title, body) => {
+			prompts.push([title, body]);
+			return false;
+		};
+		expect(await leave(swarm, { reason: "new" })).toEqual({ cancel: true });
+		expect(prompts).toEqual([
+			["The swarm is still working", "Leave this session? omp stops Parser. The board stays with this session."],
+		]);
+		swarm.ui.confirm = async () => true;
+		expect(await leave(swarm, { reason: "new" })).toBeUndefined();
+	});
+
+	test("asks above the session picker in the terminal", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("Parser"), asked("Checker"), asked("Store")));
+		for (const name of ["Parser", "Checker", "Store"]) swarm.agents.set(name, { id: name, status: "running" });
+		const options: unknown[] = [];
+		const prompts: { title: string; body: string }[] = [];
+		swarm.view.confirmView = ({ title, body, done }) => {
+			prompts.push({ title, body });
+			done(false);
+			return {};
+		};
+		swarm.ui.custom = async <T>(factory: unknown, opts?: unknown) => {
+			options.push(opts);
+			const { promise, resolve } = Promise.withResolvers<T>();
+			(factory as (ui: unknown, theme: unknown, keys: unknown, done: (result: T) => void) => unknown)(
+				{},
+				{},
+				{},
+				resolve,
+			);
+			return promise;
+		};
+		const c = swarm.ctx(LEAD, { hasUI: true, mode: "tui" });
+		expect(
+			await swarm.emit(
+				"session_before_switch",
+				{ type: "session_before_switch", reason: "resume", targetSessionFile: join(swarm.dir, "other.jsonl") },
+				c,
+			),
+		).toEqual({ cancel: true });
+		expect(options).toEqual([{ overlay: true }]);
+		expect(prompts).toEqual([
+			{
+				title: "The swarm is still working",
+				body: "Leave this session? omp stops Parser, Checker, Store. The board stays with this session.",
+			},
+		]);
+	});
+
+	test("does not ask when nobody runs, on a fork, on the same session, without UI, or with no open board", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("Parser")));
+		let count = 0;
+		swarm.ui.confirm = async () => {
+			count++;
+			return false;
+		};
+		expect(await leave(swarm, { reason: "new" })).toBeUndefined();
+		swarm.agents.set("Parser", { id: "Parser", status: "running" });
+		expect(await leave(swarm, { reason: "fork" })).toBeUndefined();
+		expect(
+			await leave(swarm, { reason: "resume", targetSessionFile: join(swarm.dir, "main.jsonl") }),
+		).toBeUndefined();
+		expect(
+			await swarm.emit(
+				"session_before_switch",
+				{ type: "session_before_switch", reason: "new" },
+				swarm.ctx(LEAD),
+			),
+		).toBeUndefined();
+		expect(
+			await leave(swarm, { reason: "resume", targetSessionFile: join(swarm.dir, "other.jsonl") }),
+		).toEqual({ cancel: true });
+		expect(count).toBe(1);
+		await swarm.call("swarm_close", { finish: true, score: 9, why: "x" });
+		expect(await leave(swarm, { reason: "new" })).toBeUndefined();
+		expect(count).toBe(1);
+	});
+});
+
+describe("members that wait", () => {
+	const task = (name: string) => ({ toolName: "task", input: { tasks: [{ name, task: "x" }] } });
+
+	test("a member waits for another, and a mention opens it", async () => {
+		const swarm = plugin();
+		const opened = await swarm.call(
+			"swarm_open",
+			opening(asked("Checker", { duty: "verifier" }), asked("Release", { after: ["Checker"] })),
+		);
+		expect(opened).toContain("Now spawn them with the task tool");
+		expect(opened).toContain("- Checker: agent task");
+		expect(opened).toContain("Do not spawn these yet. A post tells you when each one can start:");
+		expect(opened).toContain("- Release: agent task, after Checker");
+		const posts = swarm.board()?.posts ?? [];
+		expect(posts[0].text).toContain(
+			"Waiting for you: Release. Mention it as soon as what it needs is ready, not before: that starts it.",
+		);
+		expect(posts[1].text).toContain("You start after: Checker.");
+		expect(await swarm.emit("tool_call", task("Release"))).toEqual({
+			block: true,
+			reason:
+				"Nothing was spawned. Leave out Release: it waits for Checker. A post tells you when it can start. If Checker is done already, ask it to mention @Release.",
+		});
+		expect(await swarm.emit("tool_call", task("Checker"))).toBeUndefined();
+		// A member omp already knows is not blocked again.
+		swarm.agents.set("Release", { id: "Release", status: "idle" });
+		expect(await swarm.emit("tool_call", task("Release"))).toBeUndefined();
+		swarm.agents.delete("Release");
+		await swarm.call("swarm_post", { text: "@all go" }, "Checker");
+		await swarm.call("swarm_post", { text: "`@Release` and\n```\n@Release\n```" }, "Checker");
+		expect((swarm.board()?.posts ?? []).filter(post => post.from === "Monitor")).toEqual([]);
+		expect(await swarm.emit("tool_call", task("Release"))).toMatchObject({ block: true });
+		await swarm.call("swarm_post", { text: "@Release ready" }, "Checker");
+		const told = (swarm.board()?.posts ?? []).filter(post => post.from === "Monitor");
+		expect(told.map(post => post.text)).toEqual([
+			"@lead Release can start: everyone it waits for has handed over. Spawn it now with task (agent task).",
+		]);
+		expect(swarm.woken.some(({ to, body }) => to === LEAD && body.includes("Release can start"))).toBe(true);
+		expect(await swarm.emit("tool_call", task("Release"))).toBeUndefined();
+	});
+
+	test("retiring the member it waits for opens it", async () => {
+		const swarm = plugin();
+		await swarm.call(
+			"swarm_open",
+			opening(asked("Checker", { duty: "verifier" }), asked("Release", { after: ["Checker"] })),
+		);
+		const closed = await swarm.call("swarm_close", { retire: [{ name: "Checker", reason: "done" }] });
+		expect(closed).toContain("Can start now: Release. Spawn it with task.");
+		expect(await swarm.emit("tool_call", { toolName: "task", input: { name: "Release" } })).toBeUndefined();
+	});
+
+	test("a circle is refused and writes nothing", async () => {
+		const swarm = plugin();
+		expect(
+			swarm.call("swarm_open", opening(asked("A", { after: ["B"] }), asked("B", { after: ["A"] }))),
+		).rejects.toThrow("A: after goes in a circle (A → B → A).");
+		expect(existsSync(swarm.path)).toBe(false);
+	});
+
+	test("after names another member, once, with or without @", async () => {
+		const swarm = plugin();
+		await swarm.call(
+			"swarm_open",
+			opening(asked("Checker", { duty: "verifier" }), asked("Release", { after: ["@checker", "Checker"] })),
+		);
+		expect(swarm.board()?.members.find(member => member.name === "Release")?.after).toEqual(["Checker"]);
+	});
+
+	test.each([
+		["a stranger", "Nobody"],
+		["the lead", "lead"],
+		["itself", "Release"],
+	])("after refuses %s", async (_what, target) => {
+		const swarm = plugin();
+		expect(swarm.call("swarm_open", opening(asked("Release", { after: [target] })))).rejects.toThrow(
+			`Release: after must name other members, not "${target}".`,
+		);
+		expect(existsSync(swarm.path)).toBe(false);
+	});
+
+	test("an empty after is left out", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("Release", { after: [] })));
+		expect(swarm.board()?.members[0].after).toBeUndefined();
+	});
+
+	test("a member opened later tells the member it waits for", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("Checker", { duty: "verifier" })));
+		swarm.agents.set("Checker", { id: "Checker", status: "idle" });
+		const opened = await swarm.call("swarm_open", opening(asked("Release", { after: ["Checker"] })));
+		expect(opened).not.toContain("Now spawn them");
+		expect(opened).toContain("Do not spawn these yet.");
+		expect(opened).toContain("- Release: agent task, after Checker");
+		const last = swarm.board()?.posts.at(-1);
+		expect(last?.from).toBe(LEAD);
+		expect(last?.text).toBe(
+			"@Checker Release waits for you. Mention it as soon as what it needs is ready, not before: that starts it.",
+		);
+		expect(swarm.woken.some(({ to }) => to === "Checker")).toBe(true);
+	});
+
+	test("swarm_read shows who a member waits for", async () => {
+		const swarm = plugin();
+		await swarm.call(
+			"swarm_open",
+			opening(asked("Checker", { duty: "verifier" }), asked("Release", { after: ["Checker"] })),
+		);
+		const read = await swarm.call("swarm_read", {});
+		expect(read).toContain("- @Release (worker): waiting for Checker");
+	});
+
+	test("a mention of a waiting member says it waits", async () => {
+		const swarm = plugin();
+		await swarm.call(
+			"swarm_open",
+			opening(asked("Checker", { duty: "verifier" }), asked("Release", { after: ["Checker"] })),
+		);
+		const said = await swarm.call("swarm_post", { text: "@Release hello" });
+		expect(said).toContain("Not started yet: Release (waits for Checker; it reads this when it starts).");
+	});
+
+	test("after a resume an old member wakes and a waiting one still waits", async () => {
+		const swarm = plugin();
+		await swarm.call(
+			"swarm_open",
+			opening(asked("Checker", { duty: "verifier" }), asked("Release", { after: ["Checker"] })),
+		);
+		swarm.agents.set("Checker", { id: "Checker", status: "idle" });
+		await swarm.emit("session_switch", { type: "session_switch", reason: "resume", previousSessionFile: undefined });
+		const said = await swarm.call("swarm_post", { text: "@Checker @Release hello" });
+		expect(said).toContain("Woken: Checker.");
+		expect(said).toContain("Not started yet: Release (waits for Checker; it reads this when it starts).");
+	});
+
+	test("a second swarm starts over and keeps the names used", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("A")));
+		await swarm.call("swarm_close", { finish: true, score: 9, why: "x" });
+		const again = await swarm.call("swarm_open", opening(asked("B")));
+		expect(again).toContain("Now spawn them");
+		expect(swarm.board()?.members.map(member => member.name)).toEqual(["B"]);
+		expect(swarm.call("swarm_open", opening(asked("A")))).rejects.toThrow("A is already used");
+	});
+
+	test("replacing the member it waits for opens the waiter", async () => {
+		const swarm = plugin();
+		await swarm.call(
+			"swarm_open",
+			opening(asked("Checker", { duty: "verifier" }), asked("Release", { after: ["Checker"] })),
+		);
+		await swarm.call("swarm_close", { retire: [{ name: "Checker", reason: "failed" }] });
+		const opened = await swarm.call("swarm_open", opening(asked("Checker2", { duty: "verifier" })));
+		expect(opened).toContain("Now spawn them");
+		expect(swarm.board()?.members.map(member => [member.name, member.retired])).toEqual([
+			["Checker", "failed"],
+			["Release", undefined],
+			["Checker2", undefined],
+		]);
+	});
+
+	test("a provider error on the member being waited for pauses it and leaves the waiter waiting", async () => {
+		const swarm = plugin();
+		await swarm.call(
+			"swarm_open",
+			opening(asked("Checker", { duty: "verifier" }), asked("Release", { after: ["Checker"] })),
+		);
+		const error = { role: "assistant", stopReason: "error", errorMessage: "boom" };
+		await swarm.emit("agent_end", { willContinue: false, messages: [error] }, swarm.ctx("Checker"));
+		expect(swarm.board()?.members.find(member => member.name === "Checker")?.paused).toBe("boom");
+		expect(swarm.board()?.posts.at(-1)?.text).toContain("@lead Checker paused: `boom`.");
+		expect(await swarm.call("swarm_read", {})).toContain("- @Release (worker): waiting for Checker");
+		expect(
+			await swarm.emit("tool_call", { toolName: "task", input: { tasks: [{ name: "Release", task: "x" }] } }),
+		).toMatchObject({ block: true });
+	});
+
+	test("before_subagent_spawn blocks a waiting member too", async () => {
+		const swarm = plugin();
+		await swarm.call(
+			"swarm_open",
+			opening(asked("Checker", { duty: "verifier" }), asked("Release", { after: ["Checker"] })),
+		);
+		expect(await swarm.emit("before_subagent_spawn", { spawnKey: "Release" })).toEqual({
+			block: true,
+			reason:
+				"Nothing was spawned. Leave out Release: it waits for Checker. A post tells you when it can start. If Checker is done already, ask it to mention @Release.",
+		});
 	});
 });
 
@@ -752,6 +1056,98 @@ describe("compaction and rewind", () => {
 		await swarm.emit("session_tree", { type: "session_tree" });
 		expect(swarm.messages).toHaveLength(1);
 		expect(swarm.messages[0].message).toMatchObject({ customType: "omp-swarm-rules", display: false });
+	});
+
+	test("clearing the session puts the rules back too", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("A")));
+		swarm.messages.length = 0;
+		await swarm.emit("session_clear", { type: "session_clear" });
+		expect(swarm.messages).toHaveLength(1);
+		expect(swarm.messages[0].message).toMatchObject({ customType: "omp-swarm-rules", display: false });
+	});
+
+	test("compacting mid-turn delivers the rules as an aside", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("A")));
+		swarm.messages.length = 0;
+		const entries = [{ type: "message", message: { role: "toolResult", content: [] } }];
+		await swarm.emit(
+			"session_compact",
+			{ type: "session_compact" },
+			swarm.ctx(LEAD, {
+				isIdle: () => false,
+				sessionManager: {
+					getSessionId: () => "s1",
+					getSessionFile: () => join(swarm.dir, "main.jsonl"),
+					getEntries: () => entries,
+				},
+			}),
+		);
+		expect(swarm.messages).toHaveLength(1);
+		expect(swarm.messages[0].options).toEqual({ deliverAs: "aside" });
+	});
+
+	test("compacting at the end of a turn queues the rules for the next turn", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("A")));
+		swarm.messages.length = 0;
+		const entries = [{ type: "message", message: { role: "assistant", stopReason: "stop", content: [] } }];
+		await swarm.emit(
+			"session_compact",
+			{ type: "session_compact" },
+			swarm.ctx(LEAD, {
+				isIdle: () => false,
+				sessionManager: {
+					getSessionId: () => "s1",
+					getSessionFile: () => join(swarm.dir, "main.jsonl"),
+					getEntries: () => entries,
+				},
+			}),
+		);
+		expect(swarm.messages).toHaveLength(1);
+		expect(swarm.messages[0].options).toEqual({ deliverAs: "nextTurn" });
+	});
+
+	test("a compaction that fires before the final reply is saved still queues the rules", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("A")));
+		swarm.messages.length = 0;
+		const entries = [
+			{ type: "message", id: "u1", message: { role: "user", content: [] } },
+			{ type: "message", id: "a1", message: { role: "assistant", stopReason: "stop", content: [] } },
+		];
+		await swarm.emit(
+			"session_compact",
+			{ type: "session_compact", compactionEntry: { firstKeptEntryId: "a1" } },
+			swarm.ctx(LEAD, {
+				isIdle: () => false,
+				sessionManager: {
+					getSessionId: () => "s1",
+					getSessionFile: () => join(swarm.dir, "main.jsonl"),
+					getEntries: () => entries,
+				},
+			}),
+		);
+		expect(swarm.messages[0].options).toEqual({ deliverAs: "nextTurn" });
+		swarm.messages.length = 0;
+		const tool = [
+			{ type: "message", id: "u1", message: { role: "user", content: [] } },
+			{ type: "message", id: "a2", message: { role: "assistant", stopReason: "toolUse", content: [] } },
+		];
+		await swarm.emit(
+			"session_compact",
+			{ type: "session_compact", compactionEntry: { firstKeptEntryId: "a2" } },
+			swarm.ctx(LEAD, {
+				isIdle: () => false,
+				sessionManager: {
+					getSessionId: () => "s1",
+					getSessionFile: () => join(swarm.dir, "main.jsonl"),
+					getEntries: () => tool,
+				},
+			}),
+		);
+		expect(swarm.messages[0].options).toEqual({ deliverAs: "aside" });
 	});
 });
 

@@ -33,6 +33,7 @@ import {
 	mentionGraph,
 	type Post,
 	unreadPosts,
+	waitsFor,
 } from "./store";
 import { chatMarkdown, type ChatMessage, transcriptTail } from "./transcript";
 
@@ -54,6 +55,7 @@ const LOOK: Record<MemberState, { status: AgentStatus; glyph: string; style: str
 	paused: { status: "failed", glyph: "▲", style: "warning" },
 	stopped: { status: "aborted", glyph: "■", style: "error" },
 	"not started": { status: "pending", glyph: "◌", style: "dim" },
+	waiting: { status: "pending", glyph: "◌", style: "dim" },
 	retired: { status: "parked", glyph: "·", style: "dim" },
 };
 
@@ -179,6 +181,41 @@ export function openedView({ title, members }: OpenDetails, onOpen: () => void):
 			))}
 			<button text="Open board" size="sm" onAction={onOpen} />
 		</col>
+	);
+}
+
+/** A yes/no question above any open overlay, such as the session picker. */
+export function confirmView(options: { title: string; body: string; done(answer: boolean): void }): JSXNode {
+	const { title, body, done } = options;
+	const onKey = (key: KeyEvent): boolean => {
+		if (key.kind === "release") return false;
+		const letter = key.text?.toLowerCase();
+		if (key.id === "enter" || letter === "y") {
+			done(true);
+			return true;
+		}
+		if (key.id === "escape" || key.id === "ctrl+c" || letter === "n" || letter === "q") {
+			done(false);
+			return true;
+		}
+		return false;
+	};
+	return (
+		<overlay key="confirm" size="md" modal head={title} onKey={onKey}>
+			<col key="body" gap="sm">
+				<text text={body} wrap="word" />
+				<text
+					spans={[
+						{ t: "y", s: "key" },
+						{ t: " yes · ", s: "dim" },
+						{ t: "n", s: "key" },
+						{ t: " no · ", s: "dim" },
+						{ t: "Esc", s: "key" },
+						{ t: " no", s: "dim" },
+					]}
+				/>
+			</col>
+		</overlay>
 	);
 }
 
@@ -313,7 +350,12 @@ function screen(
 
 	const lastPosts = computed(() => new Map(board().posts.map(known => [known.from, known])));
 	const stateOf = (known: BoardMember): MemberState =>
-		memberState(known, feed.agents()[known.name]?.status, lastPosts().has(known.name));
+		memberState(
+			known,
+			feed.agents()[known.name]?.status,
+			lastPosts().has(known.name),
+			waitsFor(board(), known).length > 0,
+		);
 	const matches = (text: string): boolean => text.toLowerCase().includes(query().toLowerCase());
 
 	const posts = computed(() => {
@@ -829,6 +871,7 @@ function screen(
 				`**Done when** ${who.done}`,
 				`**Checked by** ${who.checkedBy ?? "Lead"}${who.group ? `, **group** ${who.group}` : ""}`,
 			];
+			if (who.after && who.after.length > 0) lines.push(`**Starts after** ${who.after.join(", ")}`);
 			if (who.checkout) lines.push(`**Works in** \`${who.checkout}\``);
 			return lines.join("\n\n");
 		};
