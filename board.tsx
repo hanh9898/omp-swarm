@@ -3,7 +3,7 @@
 // composer and the cards of the swarm tools. All of it is omp's own nodes, so
 // Tern draws it natively and any other terminal gets omp's look.
 
-import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { statSync } from "node:fs";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { AgentRef } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import {
@@ -32,7 +32,9 @@ import {
 	memberState,
 	mentionGraph,
 	type Post,
+	unreadPosts,
 } from "./store";
+import { chatMarkdown, type ChatMessage, transcriptTail } from "./transcript";
 
 /** How often the board file and the agents' activity are read. */
 export const REFRESH_MS = 500;
@@ -44,8 +46,6 @@ const COLUMN_GAP = 2;
 /** Header, rule and footer. */
 const CHROME_ROWS = 3;
 const REPLAY_MS = 700;
-const CHAT_MESSAGES = 50;
-const CHAT_TAIL_BYTES = 256 * 1024;
 
 type AgentStatus = "pending" | "running" | "failed" | "aborted" | "idle" | "parked";
 const LOOK: Record<MemberState, { status: AgentStatus; glyph: string; style: string }> = {
@@ -119,72 +119,21 @@ export function createFeed(source: { path(): string; agent(id: string): AgentRef
 	};
 }
 
-interface ChatMessage {
-	role: string;
-	content?: unknown;
-	isError?: boolean;
-	toolName?: string;
-}
-
-/** The end of an agent's conversation as Markdown: what it said, and one line per tool call. */
-export function chatMarkdown(messages: readonly ChatMessage[]): string {
-	const parts: string[] = [];
-	const quote = (text: string): void => {
-		const lines = text.trim().split("\n");
-		const cut = lines.length > 12 ? [...lines.slice(0, 12), "…"] : lines;
-		if (text.trim() !== "") parts.push(cut.map(line => `> ${line}`).join("\n"));
-	};
-	for (const { role, content, isError, toolName } of messages.slice(-CHAT_MESSAGES)) {
-		const blocks: { type?: string; text?: string; name?: string; arguments?: Record<string, unknown> }[] =
-			typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : [];
-		const text = blocks.flatMap(block => (block.type === "text" && block.text ? [block.text] : [])).join("\n");
-		if (role === "toolResult") {
-			if (isError) parts.push(`- ✗ \`${toolName}\` ${gist(text).slice(0, 200)}`);
-			continue;
-		}
-		if (role !== "assistant") {
-			quote(text);
-			continue;
-		}
-		for (const block of blocks) {
-			if (block.type === "text" && block.text?.trim()) parts.push(block.text.trim());
-			if (block.type !== "toolCall") continue;
-			const { i: intent, ...args } = block.arguments ?? {};
-			const about = typeof intent === "string" && intent ? intent : JSON.stringify(args);
-			parts.push(`- \`${block.name}\` ${about.replace(/\s+/g, " ").replaceAll("`", "'").slice(0, 160)}`);
-		}
-	}
-	return parts.join("\n\n");
-}
-
-/** Messages at the end of a transcript whose agent is asleep. */
-function transcriptTail(path: string): ChatMessage[] {
-	const file = openSync(path, "r");
-	try {
-		const { size } = fstatSync(file);
-		const from = Math.max(0, size - CHAT_TAIL_BYTES);
-		const buffer = Buffer.alloc(size - from);
-		readSync(file, buffer, 0, buffer.length, from);
-		const messages: ChatMessage[] = [];
-		for (const line of buffer.toString("utf8").split("\n")) {
-			try {
-				const entry = JSON.parse(line) as { type?: string; message?: ChatMessage };
-				if (entry.type === "message" && entry.message) messages.push(entry.message);
-			} catch {
-				// The first line of the tail is usually cut.
-			}
-		}
-		return messages;
-	} finally {
-		closeSync(file);
-	}
-}
+let chatCache: { path: string; size: number; mtimeMs: number; markdown: string } | undefined;
 
 function chatOf(ref: AgentRef | undefined): string {
 	const live = ref?.session?.messages;
 	if (live?.length) return chatMarkdown(live as readonly ChatMessage[]);
+	const path = ref?.sessionFile;
+	if (!path) return "";
 	try {
-		return ref?.sessionFile ? chatMarkdown(transcriptTail(ref.sessionFile)) : "";
+		const { size, mtimeMs } = statSync(path);
+		if (chatCache?.path === path && chatCache.size === size && chatCache.mtimeMs === mtimeMs) {
+			return chatCache.markdown;
+		}
+		const markdown = chatMarkdown(transcriptTail(path));
+		chatCache = { path, size, mtimeMs, markdown };
+		return markdown;
 	} catch {
 		return "";
 	}
@@ -378,8 +327,10 @@ function screen(
 		const shown = posts();
 		return (follow() ? undefined : shown.find(({ uid }) => uid === post())) ?? shown.at(-1);
 	});
-	/** The first post the chosen member has not read. */
-	const firstNew = computed(() => posts().find(({ n }) => n > (board().reads[member()] ?? 0))?.uid);
+	/** The first post the chosen member has not read, not counting its own. */
+	const firstNew = computed(
+		() => posts().find(({ n, from }) => n > (board().reads[member()] ?? 0) && from !== member())?.uid,
+	);
 
 	const roster = computed(() => {
 		const { members } = board();
@@ -538,7 +489,14 @@ function screen(
 			const name = tab() === "board" && pane() !== "roster" ? chosenPost()?.from : chosenMember();
 			const onlyChat = tab() === "members" && chatOnly();
 			tab.set("members");
-			if (name) chooseMember(name);
+			if (name) {
+				// The Members tab hides retired members and names the search does not match.
+				if (board().members.some(({ name: other, retired }) => other === name && retired !== undefined)) {
+					retiredShown.set(true);
+				}
+				if (query() !== "" && !matches(shownName(name))) query.set("");
+				chooseMember(name);
+			}
 			chatOnly.set(!onlyChat);
 			pane.set(onlyChat ? "roster" : "message");
 		},
@@ -684,7 +642,7 @@ function screen(
 							}}
 							value={() => {
 								const gone = board().members.some(known => known.name === name && known.retired !== undefined);
-								const unread = gone ? 0 : board().posts.length - (board().reads[name] ?? 0);
+								const unread = gone ? 0 : unreadPosts(board(), name).length;
 								return [{ t: unread > 0 ? `${unread} new` : "", s: "dim" }];
 							}}
 						/>
@@ -759,9 +717,11 @@ function screen(
 									body
 								) : (
 									<canvas
-										paint={width =>
-											renderBlock(body, width, { theme: currentTheme() }).rows.slice(0, bodyLimit())
-										}
+										paint={width => {
+											const rows = renderBlock(body, width, { theme: currentTheme() }).rows;
+											if (rows.length <= bodyLimit()) return rows;
+											return [...rows.slice(0, bodyLimit() - 1), "…"];
+										}}
 									/>
 								)),
 						];

@@ -260,7 +260,12 @@ export const userFile = (agentDir: string): string => join(agentDir, "swarm.yml"
 export const projectFile = (cwd: string): string => join(cwd, ".omp", "swarm.yml");
 
 /** Reads every layer again: an edit applies to the next command, tool call or board. */
-export async function loadConfig(cwd: string, agentDir: string, stored: Record<string, unknown>): Promise<Config> {
+export async function loadConfig(
+	cwd: string,
+	agentDir: string,
+	stored: Record<string, unknown>,
+	projectTrusted = true,
+): Promise<Config> {
 	const user = userFile(agentDir);
 	const project = projectFile(cwd);
 	const [manifest, base, userText, projectText] = await Promise.all([
@@ -268,7 +273,8 @@ export async function loadConfig(cwd: string, agentDir: string, stored: Record<s
 		defaultsText(),
 		readText(user),
 		// omp started in the folder that holds the agent directory: one file, not two layers.
-		project === user ? undefined : readText(project),
+		// An untrusted project's file is not read at all.
+		!projectTrusted || project === user ? undefined : readText(project),
 	]);
 	const { values, warnings } = resolveValues(JSON.parse(manifest).omp.settings, stored);
 	const merged = mergeLists([

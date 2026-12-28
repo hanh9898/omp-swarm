@@ -87,7 +87,7 @@ prompts:
 
       {{duties}}
     spawn: |-
-      Call `swarm_open` first and wait for its result. Its posts are the whole briefs: do not repeat them. Then make ONE `task` call with the same names and agent types and `wake: "all"`. Its shared context is exactly the text below, and each member's task is only "Do the assignment on the board addressed to @<Name>." Duties marked "goes first" get their own `task` call, and you wait for their post before you spawn the others. Pass `agent` or `role` to `swarm_open` only when the user asked for something else for that member. Never pass `model`, `effort` or `isolated` to `task`. After spawning, tell the user who owns what in one short list, say the board opens with {{boardHint}}, and end your turn; do not call `wait`: posts that mention you wake you. Shared context:
+      Call `swarm_open` first and wait for its result. Its posts are the whole briefs: do not repeat them. Then make ONE `task` call with the same names and agent types and `wake: "all"`. Its shared context is exactly the text below, and each member's task is only "Do the assignment on the board addressed to @<Name>." Duties marked "goes first" get their own `task` call, and you wait for their post before you spawn the others. Pass `agent` or `role` to `swarm_open` only when the user asked for something else for that member. Never pass `model`, `effort` or `isolated` to `task`. After spawning, tell the user who owns what in one short list, say the board opens with {{boardHint}}, and end your turn. Never call `wait` while a swarm is open: posts, mentions and task results wake you on their own; when woken, read the board, act, and end your turn. Shared context:
 
       <context>
       {{brief}}
@@ -154,7 +154,7 @@ prompts:
 
     1. Read the repository or the sources first. Do not ask what you can find out yourself.
     2. Call `swarm_ambiguity` with the request, the facts you found, the answers so far word for word, and in `extra` the questions only this task has. Do this before the first form.
-    3. While a point is not settled, ask with ONE `ask` form of at most {{questionsPerForm}} questions about the lowest points. Give each question suggested options with what each one leads to, and preselect the one you recommend. Every form also has `<label><input type="checkbox" name="enough" value="yes"> Enough questions: write the plan with your suggestions</label>`, translated for the user.
+    3. While a point is not settled, ask with ONE `ask` form of at most {{questionsPerForm}} questions about the lowest points. Give each question suggested options with what each one leads to, and preselect the one you recommend. Set each option's value to its visible text, so the answers come back in the user's words. Every form also has `<label><input type="checkbox" name="enough" value="yes"> Enough questions: write the plan with your suggestions</label>`, translated for the user.
     4. Dig into the answers: when one is vague or contradicts another, ask again about exactly that; do not accept it as it is. A point that was asked twice and is still low gets no more open questions: write the one reading you will build, ask the user to confirm or correct it, and pass its id in `confirmed`. Repeat steps 2 and 3 until every point is settled or the user picks "enough". {{roundLimit}}
     5. Before you write the plan, show one form that reads everything back: one line per point, "I understood: …", with the options "Right" and "Change". Skip it when the user picked "enough". Points left open by "enough" or the round limit go into the plan's assumptions by name.
     6. Decide the split yourself; do not ask the user about it. If the work does not divide into at least two independent pieces, write a normal plan without a `## Swarm` section, say why in one sentence, and skip step 7. If it does, write the plan in plan mode's own format and end it with a `## Swarm` section: the table `Name | Group | Duty | Role | Owns | Must not touch | Done when | Checked by` (write the role as `@role`, never a model name; the coordinator is not in the table) and the order of dependencies. {{memberLimit}} Pieces never edit the same file or answer the same question. Do not copy swarm rules into the plan. The first step of the plan's approach is, word for word: "Main session only: run this plan as a swarm. Before anything else, including the todo list, call `swarm_open` with the table in `## Swarm`. Its result holds the running rules, which replace step-by-step execution. If `swarm_open` does not exist, do the steps yourself in order."
@@ -179,12 +179,14 @@ prompts:
       copy has not landed.
     finishRated: >-
       To finish, compare the last check with every done condition and the original request, answer every open problem on
-      the board, and land all copies. Then answer this honestly from what the board shows (idle time, collisions,
-      repeated work, needless posts): "{{rating}}" Call `swarm_close` with `finish: true`, `score` and `why`. Give the
-      user the result first and the rating after it. Do not write lessons to a file.
+      the board without mentioning anyone (or in your final message), and land all copies. Then answer this honestly
+      from what the board shows (idle time, collisions, repeated work, needless posts): "{{rating}}" Call `swarm_close`
+      with `finish: true`, `score` and `why`. Give the user the result first and the rating after it. Do not write
+      lessons to a file.
     finishPlain: >-
       To finish, compare the last check with every done condition and the original request, answer every open problem on
-      the board, and land all copies. Then call `swarm_close` with `finish: true` and give the user the result.
+      the board without mentioning anyone (or in your final message), and land all copies. Then call `swarm_close` with
+      `finish: true` and give the user the result.
 
 # Keys on the board screen. A capital letter is shift plus that letter.
 keys:

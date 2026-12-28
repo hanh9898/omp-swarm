@@ -114,8 +114,13 @@ export function mentions(text: string, members: readonly (Member & { retired?: s
 	const unknown = new Set<string>();
 	const retired = new Set<string>();
 	const active = members.filter(member => member.retired === undefined);
-	const prose = text.replace(/```[\s\S]*?(?:```|$)/g, " ").replace(/`[^`\n]*`/g, " ");
-	for (const [, name] of prose.matchAll(/(?<![\w.@-])@([a-z](?:[\w-]*\w)?)(?!\w|-\w|\/\w)/gi)) {
+	const prose = text
+		.replace(
+			/(`{3,})[\s\S]*?(?:\1|(?![\s\S]))|^ {0,3}(~{3,})[^\n]*\n[\s\S]*?(?:^ {0,3}\2~*[ \t]*\r?$|(?![\s\S]))/gm,
+			" ",
+		)
+		.replace(/`[^`\n]*`/g, " ");
+	for (const [, name] of prose.matchAll(/(?<![\p{L}\p{N}_@])@([a-z](?:[\w-]*\w)?)(?![\p{L}\p{N}_]|-[\p{L}\p{N}_]|\/[\p{L}\p{N}_])/giu)) {
 		const wanted = name.toLowerCase();
 		const named = members.find(member => member.name.toLowerCase() === wanted);
 		const group = active.filter(member => member.group?.toLowerCase() === wanted);
@@ -203,11 +208,19 @@ export function load(path: string): Board | undefined {
 	return existsSync(path) ? fold(readFileSync(path, "utf8")) : undefined;
 }
 
+/** The posts `name` has not read yet. Its own posts do not count. */
+export function unreadPosts(board: Board, name: string): Post[] {
+	const read = board.reads[name] ?? 0;
+	return board.posts.filter(post => post.n > read && post.from !== name);
+}
+
 /** Follows a board file, reading only what was added since the last look. */
 export class BoardFile {
 	readonly path: string;
 	#fold = new BoardFold();
 	#offset = 0;
+	/** The last bytes before `#offset`, to notice a file that was cut and rewritten. */
+	#tail = Buffer.alloc(0);
 
 	constructor(path: string) {
 		this.path = path;
@@ -216,10 +229,12 @@ export class BoardFile {
 	/** The board after new lines were read; `undefined` when nothing changed. */
 	refresh(): Board | undefined {
 		const size = existsSync(this.path) ? statSync(this.path).size : 0;
-		if (size === this.#offset) return undefined;
-		if (size < this.#offset) {
+		const same = size >= this.#offset && this.#sameTail();
+		if (size === this.#offset && same) return undefined;
+		if (!same) {
 			this.#fold = new BoardFold();
 			this.#offset = 0;
+			this.#tail = Buffer.alloc(0);
 			if (size === 0) return undefined;
 		}
 		const chunk = Buffer.alloc(size - this.#offset);
@@ -234,8 +249,22 @@ export class BoardFile {
 		const end = chunk.lastIndexOf(0x0a, read - 1) + 1;
 		if (end === 0) return undefined;
 		this.#offset += end;
+		this.#tail = Buffer.from(chunk.subarray(Math.max(0, end - 64), end));
 		for (const line of chunk.toString("utf8", 0, end).split("\n")) this.#fold.push(line);
 		return this.#fold.snapshot();
+	}
+
+	/** Whether the bytes just before `#offset` are still the ones that were read. */
+	#sameTail(): boolean {
+		if (this.#tail.length === 0) return true;
+		const file = openSync(this.path, "r");
+		try {
+			const seen = Buffer.alloc(this.#tail.length);
+			const read = readSync(file, seen, 0, seen.length, this.#offset - seen.length);
+			return read === seen.length && seen.equals(this.#tail);
+		} finally {
+			closeSync(file);
+		}
 	}
 }
 

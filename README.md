@@ -93,7 +93,7 @@ In `/settings`, under Plugins, `omp-swarm`:
 
 ## swarm.yml
 
-Duties, interview points, prompts and keys are in `swarm.yml`: `~/.omp/agent/swarm.yml` for every project, `.omp/swarm.yml` for one project. `/swarm config` opens it with all defaults as comments. Write only what you change:
+Duties, interview points, prompts and keys are in `swarm.yml`: `~/.omp/agent/swarm.yml` for every project, `.omp/swarm.yml` for one project. `/swarm config` opens it with all defaults as comments. In a project omp does not trust (`--untrusted-project`), the project file is ignored and `/swarm config` edits only your own file. Write only what you change:
 
 ```yaml
 duties:

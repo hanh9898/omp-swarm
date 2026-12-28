@@ -2,7 +2,7 @@ import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import {
 	defaultsText,
 	dutyTable,
@@ -247,16 +247,36 @@ interface Swarm {
 	/** Messages delivered so far. */
 	woken: { to: string; body: string }[];
 	path: string;
+	dir: string;
+	sent: string[];
+	messages: { message: Record<string, unknown>; options: unknown }[];
+	commands: Map<string, { handler: (args: string, ctx: ExtensionCommandContext) => Promise<void> }>;
+	shortcuts: Map<string, { handler: (ctx: ExtensionContext) => Promise<void> }>;
+	jobs: { id: string; agentId?: string; status: string }[];
+	cancelled: string[];
+	ui: {
+		notify(text: string, level?: string): void;
+		setWidget(...args: unknown[]): void;
+		select(title: unknown, options: unknown): Promise<string | undefined>;
+		confirm(title: unknown, body: unknown): Promise<boolean>;
+		editor(title: unknown, text: string): Promise<string | undefined>;
+		notifications: { text: string; level?: string }[];
+	};
+	setOpenScreen(fn: (ctx: ExtensionContext, options: unknown) => Promise<void>): void;
+	setSendUserMessage(fn: (text: string) => Promise<void>): void;
+	ctx(id?: string, more?: Record<string, unknown>): ExtensionContext;
 	board(): Board | undefined;
 	call(tool: string, params: unknown, as?: string): Promise<string>;
+	command(name: string, args: string, ctx?: ExtensionContext): Promise<void>;
 	/** Runs the main session's handler of an event. */
-	emit(name: string, event: unknown): unknown;
+	emit(name: string, event: unknown, ctx?: ExtensionContext): unknown;
 }
 
 /** The plugin with a made-up omp around it. */
 function plugin(settings: Record<string, unknown> = {}): Swarm {
 	const dir = freshDir();
 	const sessionFile = join(dir, "main.jsonl");
+	const path = boardPath(sessionFile, "s1");
 	const agents = new Map<string, FakeRef>();
 	agents.set(LEAD, {
 		id: LEAD,
@@ -265,7 +285,26 @@ function plugin(settings: Record<string, unknown> = {}): Swarm {
 	});
 	const tools = new Map<string, Tool>();
 	const handlers = new Map<string, Handler>();
+	const commands: Swarm["commands"] = new Map();
+	const shortcuts: Swarm["shortcuts"] = new Map();
 	const woken: Swarm["woken"] = [];
+	const sent: string[] = [];
+	const messages: Swarm["messages"] = [];
+	const jobs: Swarm["jobs"] = [];
+	const cancelled: string[] = [];
+	const notifications: { text: string; level?: string }[] = [];
+	const ui: Swarm["ui"] = {
+		notify: (text, level) => void notifications.push({ text, level }),
+		setWidget: () => {},
+		select: async () => undefined,
+		confirm: async () => true,
+		editor: async (_title, text) => text,
+		notifications,
+	};
+	let openScreen = async (_ctx: ExtensionContext, _options: unknown) => {};
+	let sendUserMessage = async (text: string) => {
+		sent.push(text);
+	};
 	const roles: Record<string, string> = { plan: "a/big:high", slow: "a/big:max, a/other" };
 	const omp: Omp = {
 		stored: async () => settings,
@@ -274,6 +313,7 @@ function plugin(settings: Record<string, unknown> = {}): Swarm {
 		isChatRole: async role => role !== "judge",
 		maxConcurrency: async () => 32,
 		fallbacks: async role => (role === "plan" ? ["b/spare"] : []),
+		projectTrusted: async () => true,
 		wake: async id => {
 			if (id !== LEAD && !agents.has(id)) return undefined;
 			const deliverIrcMessage = async ({ body }: { body: string }) => {
@@ -292,31 +332,70 @@ function plugin(settings: Record<string, unknown> = {}): Swarm {
 		},
 		on: (name: string, handler: Handler) => handlers.set(name, handler),
 		registerTool: (tool: Tool) => tools.set(tool.name, tool),
-		registerCommand() {},
-		registerShortcut() {},
+		registerCommand: (name: string, def: Swarm["commands"] extends Map<string, infer T> ? T : never) =>
+			commands.set(name, def),
+		registerShortcut: (key: string, def: Swarm["shortcuts"] extends Map<string, infer T> ? T : never) =>
+			shortcuts.set(key, def),
+		getShortcutConflict: () => undefined,
+		sendUserMessage: (text: string) => sendUserMessage(text),
+		sendMessage: (message: Record<string, unknown>, options?: unknown) => void messages.push({ message, options }),
+		logger: { warn: () => {} },
 	} as unknown as ExtensionAPI;
-	const view = { REFRESH_MS: 500, createFeed: () => ({ refresh() {}, board: () => undefined }) } as never;
+	const view = {
+		REFRESH_MS: 500,
+		createFeed: () => ({ refresh() {}, board: () => load(path) }),
+		openScreen: (c: ExtensionContext, o: unknown) => openScreen(c, o),
+	} as never;
 	register(pi, omp, view, { boardKey: "", dismissKey: "" });
 
-	const ctx = (id = LEAD) =>
+	const ctx = (id = LEAD, more: Record<string, unknown> = {}) =>
 		({
 			agent: { kind: id === LEAD ? "main" : "sub", id },
 			cwd: dir,
 			mode: "print",
 			sessionManager: { getSessionId: () => "s1" },
+			isIdle: () => true,
+			ui,
+			setInterval: () => 1,
+			clearTimer: () => {},
+			getAsyncJobSnapshot: () => ({ running: jobs, recent: [], delivery: {} }),
+			cancelAsyncJob: (jobId: string) => {
+				cancelled.push(jobId);
+				return true;
+			},
+			...more,
 		}) as unknown as ExtensionContext;
-	const path = boardPath(sessionFile, "s1");
 	return {
 		omp,
 		agents,
 		woken,
 		path,
+		dir,
+		sent,
+		messages,
+		commands,
+		shortcuts,
+		jobs,
+		cancelled,
+		ui,
+		setOpenScreen: fn => {
+			openScreen = fn;
+		},
+		setSendUserMessage: fn => {
+			sendUserMessage = fn;
+		},
+		ctx,
 		board: () => load(path),
 		call: async (tool, params, as = LEAD) => {
 			const result = await tools.get(tool)?.execute("1", params, undefined, undefined, ctx(as));
 			return result?.content[0].text ?? "";
 		},
-		emit: (name, event) => handlers.get(name)?.(event as never, ctx()),
+		command: async (name, args, c = ctx()) => {
+			const def = commands.get(name);
+			if (!def) throw new Error(`no command ${name}`);
+			await def.handler(args, c as ExtensionCommandContext);
+		},
+		emit: (name, event, c = ctx()) => handlers.get(name)?.(event as never, c),
 	};
 }
 
@@ -361,6 +440,15 @@ describe("swarm_open", () => {
 		const swarm = plugin();
 		expect(swarm.call("swarm_open", opening(...members))).rejects.toThrow(error);
 		expect(existsSync(swarm.path)).toBe(false);
+	});
+
+	test("refuses a group named like a retired member", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("Parser")));
+		await swarm.call("swarm_close", { retire: [{ name: "Parser", reason: "done" }] });
+		expect(swarm.call("swarm_open", opening(asked("Fix1", { group: "Parser" })))).rejects.toThrow(
+			"Parser is a member",
+		);
 	});
 
 	test("refuses names used before in the session, and more members than allowed", async () => {
@@ -472,8 +560,70 @@ describe("swarm_post", () => {
 	test("refuses long posts and agents that are not members", async () => {
 		expect(swarm.call("swarm_post", { text: "x".repeat(201) }, "A")).rejects.toThrow("Post too long");
 		expect(swarm.call("swarm_post", { text: "hi" }, "Stranger")).rejects.toThrow("not a member");
-		expect(swarm.call("swarm_post", { text: "hi" }, "Gone")).rejects.toThrow("not a member");
+		expect(swarm.call("swarm_post", { text: "hi" }, "Gone")).rejects.toThrow("You were retired: done. End your turn.");
 		expect(swarm.board()?.posts).toHaveLength(4);
+	});
+
+	test("after the handoff, more posts between the pair do not wake the coordinator again", async () => {
+		const swarm = plugin({ pingPongLimit: 2 });
+		await swarm.call("swarm_open", opening(asked("A"), asked("B")));
+		await swarm.call("swarm_post", { text: "@B one" }, "A");
+		await swarm.call("swarm_post", { text: "@A two" }, "B");
+		swarm.woken.length = 0;
+		const said = await swarm.call("swarm_post", { text: "@A three" }, "B");
+		expect(said).toContain("A was not woken");
+		expect(swarm.woken).toEqual([]);
+	});
+
+	test("a second exchange after other work is handed over again", async () => {
+		const swarm = plugin({ pingPongLimit: 4 });
+		await swarm.call("swarm_open", opening(asked("A"), asked("B"), asked("C")));
+		const talk = async (n: number) => {
+			for (let i = 0; i < n; i++) {
+				await swarm.call("swarm_post", { text: `@${i % 2 ? "A" : "B"} no ${i}` }, i % 2 ? "B" : "A");
+			}
+		};
+		const told = () => (swarm.board()?.posts ?? []).filter(post => post.from === "Monitor");
+		await talk(4);
+		expect(told()).toHaveLength(1);
+		await swarm.call("swarm_post", { text: "@C please look" }, "A");
+		await talk(4);
+		expect(told()).toHaveLength(2);
+	});
+
+	test("names that share a prefix are not one pair", async () => {
+		const swarm = plugin({ pingPongLimit: 4 });
+		await swarm.call("swarm_open", opening(asked("Parser"), asked("Fix1"), asked("Fix10")));
+		const talk = async (a: string, b: string) => {
+			for (let i = 0; i < 4; i++) {
+				await swarm.call("swarm_post", { text: `@${i % 2 ? a : b} no ${i}` }, i % 2 ? b : a);
+			}
+		};
+		await talk("Fix10", "Parser");
+		await talk("Fix1", "Parser");
+		const told = (swarm.board()?.posts ?? []).filter(post => post.from === "Monitor").map(post => post.text);
+		expect(
+			told.some(
+				text =>
+					text.startsWith("@lead Fix1 and Parser have exchanged ") ||
+					text.startsWith("@lead Parser and Fix1 have exchanged "),
+			),
+		).toBe(true);
+	});
+});
+
+describe("author", () => {
+	test("a retired member and a closed board are told so", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("A"), asked("B")));
+		await swarm.call("swarm_close", { retire: [{ name: "A", reason: "done" }] });
+		expect(swarm.call("swarm_post", { text: "hi" }, "A")).rejects.toThrow("You were retired: done. End your turn.");
+		expect(swarm.call("swarm_read", {}, "A")).rejects.toThrow("You were retired: done. End your turn.");
+		await swarm.call("swarm_close", { finish: true, score: 9, why: "x" });
+		expect(swarm.call("swarm_post", { text: "hi" }, "B")).rejects.toThrow("The swarm is closed. End your turn.");
+		expect(swarm.call("swarm_read", {}, "B")).rejects.toThrow("The swarm is closed. End your turn.");
+		expect(await swarm.call("swarm_read", {})).toContain("Members:");
+		expect(swarm.call("swarm_post", { text: "hi" })).rejects.toThrow("No open swarm.");
 	});
 });
 
@@ -494,6 +644,26 @@ describe("swarm_read", () => {
 		expect(await swarm.call("swarm_read", {}, "B")).toContain("No unread posts.");
 	});
 
+	test("a member's own posts are not unread", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("A"), asked("B")));
+		await swarm.call("swarm_read", {}, "A");
+		await swarm.call("swarm_post", { text: "mine" }, "A");
+		expect(await swarm.call("swarm_read", {}, "A")).toContain("No unread posts.");
+		expect(await swarm.call("swarm_read", {}, "B")).toContain("#3 @A\nmine");
+	});
+
+	test("looking back with from says how to continue", async () => {
+		const swarm = plugin({ readMaxChars: 1000 });
+		await swarm.call("swarm_open", opening(asked("A"), asked("B")));
+		await swarm.call("swarm_post", { text: "x".repeat(700) }, "A");
+		await swarm.call("swarm_post", { text: "y".repeat(700) }, "A");
+		const first = await swarm.call("swarm_read", { from: "@A" }, "B");
+		expect(first).toContain("1 more post(s): call swarm_read again with since: 3.");
+		const second = await swarm.call("swarm_read", { from: "@A", since: 3 }, "B");
+		expect(second).toContain("y".repeat(700));
+	});
+
 	test("looking back does not move the reader's place", async () => {
 		const swarm = plugin();
 		await swarm.call("swarm_open", opening(asked("A"), asked("B")));
@@ -506,6 +676,16 @@ describe("swarm_read", () => {
 	});
 });
 
+test("closing the swarm stops members that are still running", async () => {
+	const swarm = plugin();
+	await swarm.call("swarm_open", opening(asked("A"), asked("B")));
+	swarm.jobs.push({ id: "job1", agentId: "A", status: "running" }, { id: "job2", agentId: "B", status: "running" });
+	await swarm.call("swarm_close", { retire: [{ name: "A", reason: "done" }] });
+	expect(swarm.cancelled).toEqual(["job1"]);
+	await swarm.call("swarm_close", { finish: true, score: 9, why: "x" });
+	expect(swarm.cancelled).toEqual(["job1", "job2"]);
+});
+
 test("swarm_close asks for a rating only while `retro` is on", async () => {
 	const rated = plugin();
 	await rated.call("swarm_open", opening(asked("A")));
@@ -515,6 +695,114 @@ test("swarm_close asks for a rating only while `retro` is on", async () => {
 	await plain.call("swarm_open", opening(asked("A")));
 	expect(await plain.call("swarm_close", { finish: true })).toContain("closed");
 	expect(plain.board()?.closed).toBeDefined();
+});
+
+describe("board screen", () => {
+	test("two quick opens show one screen", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("A")));
+		const stored = Promise.withResolvers<Record<string, unknown>>();
+		swarm.omp.stored = () => stored.promise;
+		let opened = 0;
+		swarm.setOpenScreen(async () => {
+			opened++;
+		});
+		const c = swarm.ctx(LEAD, { mode: "tui" });
+		const first = swarm.command("swarm", "board", c);
+		const second = swarm.command("swarm", "board", c);
+		await Promise.resolve();
+		stored.resolve({});
+		await Promise.all([first, second]);
+		expect(opened).toBe(1);
+	});
+});
+
+describe("compaction and rewind", () => {
+	test("compacting the session puts the rules back for the next turn", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("A")));
+		swarm.messages.length = 0;
+		await swarm.emit("session_compact", { type: "session_compact" });
+		expect(swarm.messages).toHaveLength(1);
+		const { message, options } = swarm.messages[0];
+		expect(message).toMatchObject({ customType: "omp-swarm-rules", display: false });
+		expect(message.content).toContain("Rules for running this swarm:");
+		expect(message.content).toContain("1. ");
+		expect(options).toEqual({ deliverAs: "nextTurn" });
+	});
+
+	test("compacting with no open board lets the next swarm carry the rules again", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("A")));
+		await swarm.call("swarm_close", { finish: true, score: 9, why: "x" });
+		await swarm.emit("session_compact", { type: "session_compact" });
+		expect(swarm.messages).toEqual([]);
+		const again = await swarm.call("swarm_open", opening(asked("B")));
+		expect(again).toContain("Rules for running this swarm");
+	});
+
+	test("rewinding the session puts the rules back too", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("A")));
+		swarm.messages.length = 0;
+		await swarm.emit("session_branch", { type: "session_branch", reason: "branch" });
+		expect(swarm.messages).toHaveLength(1);
+		expect(swarm.messages[0].message).toMatchObject({ customType: "omp-swarm-rules", display: false });
+		swarm.messages.length = 0;
+		await swarm.emit("session_tree", { type: "session_tree" });
+		expect(swarm.messages).toHaveLength(1);
+		expect(swarm.messages[0].message).toMatchObject({ customType: "omp-swarm-rules", display: false });
+	});
+});
+
+describe("commands", () => {
+	test("/swarm refuses while plan mode is active", async () => {
+		const swarm = plugin();
+		const state = {
+			plan: { status: "active" },
+			vibe: { status: "inactive" },
+			precise: { status: "inactive" },
+			goal: { status: "inactive" },
+			loop: { status: "inactive" },
+		};
+		const c = swarm.ctx(LEAD, {
+			sessionModes: { getState: () => state, set: async () => ({ ok: true, changed: true, state }) },
+		});
+		await swarm.command("swarm", "do it", c);
+		expect(swarm.sent).toEqual([]);
+		expect(swarm.ui.notifications.at(-1)).toEqual({ text: "Exit plan mode first.", level: "error" });
+	});
+
+	test("a failed /swarm send does not swallow the rules", async () => {
+		const swarm = plugin();
+		swarm.setSendUserMessage(async () => {
+			throw new Error("dropped");
+		});
+		await expect(swarm.command("swarm", "do it")).rejects.toThrow("dropped");
+		const opened = await swarm.call("swarm_open", opening(asked("A")));
+		expect(opened).toContain("Rules for running this swarm");
+	});
+});
+
+describe("untrusted project", () => {
+	test("the project's swarm.yml is ignored and /swarm config offers only the user file", async () => {
+		const swarm = plugin();
+		mkdirSync(join(swarm.dir, ".omp"), { recursive: true });
+		writeFileSync(join(swarm.dir, ".omp", "swarm.yml"), "prompts:\n  start: PROJECT START {{task}}\n");
+		swarm.omp.projectTrusted = async () => false;
+		await swarm.command("swarm", "do it");
+		expect(swarm.sent.at(-1)).not.toContain("PROJECT START");
+		const choices: string[][] = [];
+		swarm.ui.select = async (_title, options) => {
+			choices.push(options as string[]);
+			return undefined;
+		};
+		await swarm.command("swarm", "config", swarm.ctx(LEAD, { hasUI: true }));
+		expect(choices[0]).toEqual(["For me (all projects)"]);
+		swarm.omp.projectTrusted = async () => true;
+		await swarm.command("swarm", "do it");
+		expect(swarm.sent.at(-1)).toContain("PROJECT START");
+	});
 });
 
 describe("swarm_ambiguity", () => {
