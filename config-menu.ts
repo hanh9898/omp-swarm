@@ -3,7 +3,7 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { ExtensionCommandContext } from "@oh-my-pi/pi-coding-agent";
-import { defaultsText, type HostFacts, mergeLists, projectFile, userFile } from "./config";
+import { defaultsText, type HostFacts, keyId, mergeLists, projectFile, userFile } from "./config";
 import { setEntry } from "./config-edit";
 import { NEXT } from "./help";
 
@@ -67,8 +67,6 @@ function rawKeys(texts: (string | undefined)[]): Record<string, unknown> {
 	return out;
 }
 
-const normalizeKey = (raw: string): string => (/^[A-Z]$/.test(raw) ? `shift+${raw.toLowerCase()}` : raw);
-
 /** Keys held by more than one action, in the order the actions are processed. */
 function keyClashes(
 	lists: Record<string, string[]>,
@@ -78,7 +76,7 @@ function keyClashes(
 	const out: { key: string; raw: string; action: string; other: string }[] = [];
 	for (const action of actions) {
 		for (const raw of new Set(lists[action] ?? [])) {
-			const key = normalizeKey(raw);
+			const key = keyId(raw) ?? raw;
 			const held = holder.get(key);
 			if (held && held.action !== action) out.push({ key, raw, action, other: held.action });
 			else holder.set(key, { action, raw });

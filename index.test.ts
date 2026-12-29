@@ -954,10 +954,10 @@ describe("swarm_post", () => {
 		expect(swarm.woken[0].body).toStartWith("Board post #5 from @A: @B @Late");
 	});
 
-	test("does not wake a member that was stopped", async () => {
+	test("wakes a member that was stopped", async () => {
 		swarm.agents.set("B", { id: "B", status: "aborted" });
-		expect(await swarm.call("swarm_post", { text: "@B go" })).toContain("Stopped: B.");
-		expect(swarm.woken).toEqual([]);
+		expect(await swarm.call("swarm_post", { text: "@B go" })).toContain("Woken: B.");
+		expect(swarm.woken.map(({ to }) => to)).toEqual(["B"]);
 	});
 
 	test("two members that only answer each other are handed to the coordinator", async () => {
@@ -1535,20 +1535,18 @@ describe("swarm mode and rooms", () => {
 		expect(swarm.board()?.members.some(member => member.name === "Other")).toBe(false);
 	});
 
-	test("a stopped member is refused before anything is written, and a new name works after retiring it", async () => {
+	test("a member stopped by /swarm off can be given new work when the room is back", async () => {
 		const swarm = plugin();
 		await swarm.call("swarm_open", opening(asked("Parser")));
 		swarm.agents.set("Parser", { id: "Parser", status: "running" });
 		await swarm.command("swarm", "off");
 		swarm.agents.set("Parser", { id: "Parser", status: "aborted" });
 		await swarm.command("swarm", "");
-		const before = readFileSync(swarm.path, "utf8");
-		expect(swarm.call("swarm_open", opening(asked("Parser")))).rejects.toThrow(
-			"Parser was stopped and cannot be woken. Retire it with swarm_close and open a member with another name.",
+		swarm.woken.length = 0;
+		expect(await swarm.call("swarm_open", opening(asked("Parser")))).toContain(
+			"Woken with new work: Parser. Do not spawn them again.",
 		);
-		expect(readFileSync(swarm.path, "utf8")).toBe(before);
-		await swarm.call("swarm_close", { retire: [{ name: "Parser", reason: "stopped" }] });
-		expect(await swarm.call("swarm_open", opening(asked("Newbie")))).toContain("Now spawn them");
+		expect(swarm.woken.map(({ to }) => to)).toEqual(["Parser"]);
 	});
 
 	test("a reassigned member that was never spawned goes to the spawn list, and a failed wake is reported", async () => {

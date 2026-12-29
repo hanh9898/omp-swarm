@@ -571,7 +571,6 @@ export function register(
 	// ─── Waking agents ─────────────────────────────────────────────────────
 
 	async function deliver(from: string, to: string, body: string): Promise<string> {
-		if (registry().get(to)?.status === "aborted") return "Stopped";
 		let session: Session | undefined;
 		try {
 			session = await omp.wake(to, wakeOrder());
@@ -1124,11 +1123,7 @@ export function register(
 			} else if (members.some(member => member.name.toLowerCase() === key)) {
 				errors.push(`${name} is in the list twice.`);
 			} else if (existing) {
-				if (registry().get(existing.name)?.status === "aborted") {
-					errors.push(
-						`${existing.name} was stopped and cannot be woken. Retire it with swarm_close and open a member with another name.`,
-					);
-				} else if (existing.duty !== rest.duty) {
+				if (existing.duty !== rest.duty) {
 					if (!existing.joined) {
 						errors.push(
 							`${existing.name} is a ${existing.duty} in this room; give it ${existing.duty} work, or open a member with another name.`,

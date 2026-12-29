@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionCommandContext } from "@oh-my-pi/pi-coding-agent";
-import { defaultsText, type HostFacts, mergeLists, resolveValues, swarmPrompt } from "./config";
+import { defaultsText, type HostFacts, keyId, mergeLists, resolveValues, swarmPrompt } from "./config";
 import { lineOf, setEntry, syntaxLine } from "./config-edit";
 import { editConfig } from "./config-menu";
 
@@ -15,6 +15,30 @@ const freshDir = (): string => {
 	mkdirSync(dir);
 	return dir;
 };
+
+describe("keyId", () => {
+	test("gives the id omp reports for every way to write a key", () => {
+		const ids = {
+			w: "w",
+			G: "shift+g",
+			"?": "?",
+			"shift+?": "?",
+			"+": "+",
+			"ctrl++": "ctrl++",
+			đ: "đ",
+			ESC: "escape",
+			PageUp: "pageUp",
+			F12: "f12",
+			"Shift+Ctrl+x": "ctrl+shift+x",
+			"shift+tab": "shift+tab",
+		};
+		expect(Object.fromEntries(Object.keys(ids).map(raw => [raw, keyId(raw)]))).toEqual(ids);
+	});
+
+	test("knows a name no key has", () => {
+		for (const raw of ["ew", "ctrl+", "ctrl", "hyper+x", "f0", "f36", " ", ""]) expect(keyId(raw)).toBeUndefined();
+	});
+});
 
 describe("lineOf", () => {
 	const text = [
@@ -326,6 +350,26 @@ describe("editConfig", () => {
 		};
 		expect(parsed.checks.goal).toBeNull();
 		expect(parsed.keys.zoom).toEqual([]);
+	});
+
+	test("a key that cannot be pressed reopens the form with the text just entered", async () => {
+		const dir = freshDir();
+		const path = join(dir, "swarm.yml");
+		const initial = "keys:\n  zoom: [z]\n";
+		writeFileSync(path, initial);
+		const raw = rawKeys([await defaultsText(), initial]);
+		const data: Record<string, unknown> = {};
+		for (const action of Object.keys(raw)) data[`key:${action}`] = (raw[action] as string[]).join(" ");
+		data["key:write"] = "ew";
+		const { ctx, ui } = fakeCtx(dir, {
+			select: ["For me (all projects)", "Keys", "Done"],
+			form: [data, undefined],
+		});
+		await editConfig(ctx, deps(dir));
+		expect(ui.forms).toHaveLength(2);
+		expect(ui.forms[1]).toContain('value="ew"');
+		expect(ui.forms[1]).toContain("there is no key called");
+		expect(readFileSync(path, "utf8")).toBe(initial);
 	});
 
 	test("a duplicate key reopens the form with the text just entered", async () => {

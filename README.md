@@ -21,7 +21,7 @@ Swarm mode turns a thread into one room. The room stays open from one job to the
 | `/swarm` | Turns swarm mode on, or opens the room's board when it is already on. |
 | `/swarm <task>` | Gives the lead a task to split into a job. A task that does not divide is done by the main agent alone, without a job. |
 | `/swarm post <text>` | Writes to the room as You, e.g. `/swarm post @Parser use tabs`. Without a mention it goes to `@lead`. |
-| `/swarm off` | Turns swarm mode off. The posts and members stay; `/swarm` brings the room back. |
+| `/swarm off` | Turns swarm mode off and stops members that are working, after asking. The posts and members stay: after `/swarm` brings the room back, a mention wakes a stopped member too. |
 | `/swarm board` | Opens the board. `alt+w` does the same. |
 | `/swarm config` | Edits duties, interview points, prompts and keys. |
 | `/swarm help` | How it works, with examples. |
@@ -38,6 +38,8 @@ While a job runs:
 - `@You` is you. The lead and members answer your posts on the board and mention `@You`.
 
 The latest post is shown under the composer while swarm mode is on. `alt+x` hides that line until the next post.
+
+`ctrl+o` expands the swarm's cards in the conversation. In a plain terminal omp leaves cards that have scrolled off as they were; press `alt+l` after it to redraw them all.
 
 The room is saved with the session: `omp --resume` brings back all posts, and a mention wakes a member on the model it had. Leaving a session with `/new`, `/resume` or `/delete` while a member is still running asks first; the room stays with the old session.
 
@@ -107,7 +109,7 @@ In `/settings`, under Plugins, `omp-swarm`:
 
 ## swarm.yml
 
-Duties, interview points, prompts and keys are in `swarm.yml`: `~/.omp/agent/swarm.yml` for every project, `.omp/swarm.yml` for one project. `/swarm config` edits them with forms: duties, interview points, keys, prompts, or the whole file. It keeps your comments, and warns with the line number when a value is wrong. In a project omp does not trust (`--untrusted-project`), the project file is ignored and `/swarm config` edits only your own file. You can also write only what you change:
+Duties, interview points, prompts and keys are in `swarm.yml`: `~/.omp/agent/swarm.yml` for every project, `.omp/swarm.yml` for one project. `/swarm config` edits them with forms: duties, interview points, keys, prompts, or the whole file. It keeps your comments, and warns with the line number when a value is wrong, such as a key that does not exist. In a project omp does not trust (`--untrusted-project`), the project file is ignored and `/swarm config` edits only your own file. You can also write only what you change:
 
 ```yaml
 duties:

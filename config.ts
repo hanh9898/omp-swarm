@@ -259,9 +259,37 @@ export function mergeLists(layers: { source: string; text: string | undefined }[
 	return { lists, warnings };
 }
 
+const NAMED_KEYS: Record<string, string> = {
+	...Object.fromEntries(
+		"escape enter tab space backspace delete insert clear home end up down left right"
+			.split(" ")
+			.map(name => [name, name]),
+	),
+	esc: "escape",
+	return: "enter",
+	pageup: "pageUp",
+	pagedown: "pageDown",
+};
+
+/** The id omp reports for a key written in swarm.yml, such as `shift+g` for `G`; undefined when no key has that name. */
+export function keyId(raw: string): string | undefined {
+	const [, prefix, base] = /^((?:(?:ctrl|alt|shift|super)\+)*)(.+)$/iu.exec(raw) ?? [];
+	if (base === undefined) return undefined;
+	const lower = base.toLowerCase();
+	const named = NAMED_KEYS[lower] ?? (/^f([1-9]|[12]\d|3[0-5])$/.test(lower) ? lower : undefined);
+	if (!named && !/^[^\s\p{C}]$/u.test(base)) return undefined;
+	const held = new Set(prefix.toLowerCase().split("+"));
+	if (/^[A-Z]$/.test(base)) held.add("shift");
+	const key = named ?? (/^[A-Z]$/.test(base) ? lower : base);
+	const modifiers = ["ctrl", "alt", "shift", "super"].filter(name => held.has(name));
+	// Shift alone with a symbol that needs it is reported as the symbol.
+	if (modifiers.join() === "shift" && /^[!@#$%^&*()_+{}|:<>?~"]$/.test(key)) return key;
+	return [...modifiers, key].join("+");
+}
+
 /**
  * Key ids as omp reports them, each on one action only: a key the user set wins over a default one without a
- * warning, two user keys that clash warn, and `back` always has escape.
+ * warning, two user keys that clash warn, as does a name no key has, and `back` always has escape.
  */
 function resolveKeys(
 	keys: Record<string, string[]>,
@@ -278,15 +306,18 @@ function resolveKeys(
 		.sort((a, b) => b.layer - a.layer || a.at - b.at);
 	for (const { action, list, layer } of ordered) {
 		for (const raw of new Set(list)) {
-			// omp reports a capital letter as shift plus the letter.
-			const key = /^[A-Z]$/.test(raw) ? `shift+${raw.toLowerCase()}` : raw;
+			const key = keyId(raw);
+			if (key === undefined) {
+				warn(action, `keys.${action}: there is no key called "${raw}"`);
+				continue;
+			}
 			const held = holder.get(key);
 			if (held !== undefined && held !== action) {
 				// A default key the user took over is dropped without a warning.
 				if (layer > 0 || (layers[held] ?? 0) === 0) {
 					warn(action, `keys.${action}: ${raw} is already used by keys.${held}`);
 				}
-			} else {
+			} else if (!out[action].includes(key)) {
 				holder.set(key, action);
 				out[action].push(key);
 			}
