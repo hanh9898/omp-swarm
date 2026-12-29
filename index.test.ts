@@ -681,6 +681,29 @@ describe("members that wait", () => {
 		expect(await swarm.emit("tool_call", { toolName: "task", input: { name: "Release" } })).toBeUndefined();
 	});
 
+	test("eval agent() for a waiting member is blocked before it takes the name", async () => {
+		const swarm = plugin();
+		await swarm.call(
+			"swarm_open",
+			opening(asked("Checker", { duty: "verifier" }), asked("Release", { after: ["Checker"] })),
+		);
+		const cell = (code: string) => ({ toolName: "eval", input: { code, language: "py" } });
+		const blocked = {
+			block: true,
+			reason:
+				"Nothing was spawned. Leave out Release: it waits for Checker. A post tells you when it can start. If Checker is done already, ask it to mention @Release.",
+		};
+		expect(await swarm.emit("tool_call", cell('h = agent("say hi", label="Release")\nprint(h.status)'))).toEqual(
+			blocked,
+		);
+		// A cell that spawns nobody, or spawns another agent, is left alone.
+		expect(await swarm.emit("tool_call", cell('print("Release is waiting")'))).toBeUndefined();
+		expect(await swarm.emit("tool_call", cell('agent("hi", label="Helper")'))).toBeUndefined();
+		// After the handover the same cell may spawn it.
+		await swarm.call("swarm_post", { text: "@Release ready" }, "Checker");
+		expect(await swarm.emit("tool_call", cell('h = agent("say hi", label="Release")'))).toBeUndefined();
+	});
+
 	test("a circle is refused and writes nothing", async () => {
 		const swarm = plugin();
 		expect(

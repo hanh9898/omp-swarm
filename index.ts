@@ -745,10 +745,26 @@ export function register(
 	});
 
 	pi.on("tool_call", (event, ctx) => {
-		if (event.toolName !== "task" || ctx.agent.kind !== "main") return undefined;
+		if (ctx.agent.kind !== "main") return undefined;
 		const board = openBoard();
 		if (!board) return undefined;
 		const asked = event.input as Record<string, unknown>;
+		if (event.toolName === "eval") {
+			// eval's agent() reserves the name before before_subagent_spawn runs, so blocking there
+			// would leave the member's name taken and the later task would be numbered Release-2.
+			const code = typeof asked.code === "string" ? asked.code : "";
+			if (!/\b(?:agent|workpool)\s*\(/.test(code)) return undefined;
+			for (const member of board.members) {
+				if (member.retired !== undefined || registry().get(member.name)) continue;
+				const waiting = waitsFor(board, member);
+				if (waiting.length === 0) continue;
+				if (new RegExp(`(?<![A-Za-z0-9])${member.name}(?![A-Za-z0-9])`, "i").test(code)) {
+					return { block: true, reason: blockedReason(member.name, waiting) };
+				}
+			}
+			return undefined;
+		}
+		if (event.toolName !== "task") return undefined;
 		const names = Array.isArray(asked.tasks)
 			? asked.tasks.map(item => (item as Record<string, unknown> | undefined)?.name)
 			: [asked.name];
