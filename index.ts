@@ -5,44 +5,50 @@
 // the board file (store.ts); only the main session keeps state of its own.
 
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { readdir } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { AgentRef } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type * as BoardView from "./board";
+import type * as CardsView from "./cards";
 import {
 	type AgentInfo,
 	agentExists,
 	bareRole,
 	type Config,
-	defaultsText,
 	type HostFacts,
 	isTaggedAgent,
 	loadConfig,
 	memberLimit,
-	mergeLists,
 	planPrompt,
-	projectFile,
 	type RoleInfo,
 	rulesText,
 	swarmPrompt,
 	usableDuties,
-	userFile,
 	type Values,
 } from "./config";
+import { editConfig } from "./config-menu";
+import { COMPLETIONS, HELP, NEXT } from "./help";
 import {
+	activeJob,
 	append,
 	type Board,
 	type BoardMember,
 	boardPath,
+	type Entry,
+	forgetLink,
 	LEAD,
+	linkedBoard,
 	load,
 	type Member,
+	mentions,
 	memberState,
 	MONITOR,
 	pingPong,
 	type Post,
 	unreadPosts,
+	USER,
 	usedNames,
 	waitsFor,
 } from "./store";
@@ -73,8 +79,11 @@ export interface Omp {
 	fallbacks(role: string): Promise<string[]>;
 	/** Whether the project's own configuration may be read. */
 	projectTrusted(): Promise<boolean>;
-	/** The agent's live session, revived if it was asleep; `undefined` when omp does not know the agent. */
-	wake(id: string): Promise<Session | undefined>;
+	/**
+	 * The agent's live session, revived if it was asleep; `undefined` when omp does not know the agent.
+	 * `sessionFiles` are searched in order: the current session first, then the room's other sessions from newest to oldest.
+	 */
+	wake(id: string, sessionFiles?: readonly string[]): Promise<Session | undefined>;
 	/** Scores from 0 to 1 by question id. */
 	judge(
 		state: { request: string; facts: string[]; answers: { q: string; a: string }[] },
@@ -82,6 +91,26 @@ export interface Omp {
 		ctx: ExtensionContext,
 		signal: AbortSignal,
 	): Promise<Record<string, number>>;
+	/** Rewrites a YAML file keeping its comments; `undefined` when omp cannot do it. */
+	rewrite(path: string, source: string, target: Record<string, unknown>): Promise<string | undefined>;
+}
+
+/**
+ * Looks for an agent in the given session files, in order. A session file that
+ * is gone is skipped, and the scan stops as soon as the agent is found: omp
+ * warns that scanning another root can replace an id that both roots have.
+ */
+export async function findInSessions(
+	files: readonly string[],
+	found: () => boolean,
+	scan: (file: string) => Promise<void>,
+): Promise<boolean> {
+	for (const file of files) {
+		if (!file || !existsSync(file)) continue;
+		await scan(file);
+		if (found()) return true;
+	}
+	return false;
 }
 
 /**
@@ -142,13 +171,18 @@ function ompInternals(pi: ExtensionAPI): Omp {
 				const { isProjectTrusted } = await import("@oh-my-pi/pi-utils");
 				return isProjectTrusted();
 			}),
-		wake: async id => {
+		wake: async (id, sessionFiles) => {
 			const registry = pi.pi.AgentRegistry.global();
 			if (id === LEAD) return registry.get(LEAD)?.session ?? undefined;
 			if (!registry.get(id)) {
 				// After a resume, omp has not looked at the session's old agents yet.
 				const { ensurePersistedRoster } = await import("@oh-my-pi/pi-coding-agent/registry/persisted-agents");
-				await ensurePersistedRoster(registry, registry.get(LEAD)?.session?.sessionFile);
+				const files = sessionFiles ?? [registry.get(LEAD)?.session?.sessionFile ?? ""];
+				await findInSessions(
+					files,
+					() => !!registry.get(id),
+					file => ensurePersistedRoster(registry, file).then(() => {}),
+				);
 			}
 			if (!registry.get(id)) return undefined;
 			const { AgentLifecycleManager } = await import("@oh-my-pi/pi-coding-agent/registry/agent-lifecycle");
@@ -185,6 +219,11 @@ function ompInternals(pi: ExtensionAPI): Omp {
 			);
 			return Object.fromEntries(Object.entries(answers).map(([id, answer]) => [id, answer.noul]));
 		},
+		rewrite: (path, source, target) =>
+			orElse<string | undefined>(undefined, async () => {
+				const { reconcileYamlConfig } = await import("@oh-my-pi/pi-coding-agent/config/yaml-reconcile");
+				return reconcileYamlConfig(path, source, target);
+			}),
 	};
 }
 
@@ -195,7 +234,7 @@ const string = (description: string) => ({ type: "string", description });
 const OPEN_PARAMS = {
 	type: "object",
 	properties: {
-		title: string("A few words naming the swarm"),
+		title: string("A few words naming the job"),
 		task: string("The user's request, word for word"),
 		members: {
 			type: "array",
@@ -239,7 +278,7 @@ const CLOSE_PARAMS = {
 				required: ["name", "reason"],
 			},
 		},
-		finish: { type: "boolean", description: "Close the board: the work is done" },
+		finish: { type: "boolean", description: "Finish the current job: the work is done" },
 		score: { type: "number", minimum: 1, maximum: 10, description: "Your rating of the swarm" },
 		why: string("Why not a 10, and what would make it one"),
 	},
@@ -282,8 +321,29 @@ interface OpenMember extends Omit<Member, "agent"> {
 export interface OpenDetails {
 	title: string;
 	members: Member[];
+	again?: string[];
 }
-export type PostDetails = Pick<Post, "n" | "from" | "to" | "text">;
+export type PostDetails = Pick<Post, "n" | "from" | "to" | "text"> & { outcome?: string };
+export interface ReadDetails {
+	count: number;
+	first?: number;
+	last?: number;
+	left: number;
+}
+export interface CloseDetails {
+	title: string;
+	score?: number;
+	why?: string;
+	ms?: number;
+	retired: { name: string; reason: string }[];
+	finish: boolean;
+}
+export interface ClarityDetails {
+	settled: number;
+	total: number;
+	open: { id: string; question: string; score: number }[];
+	judged: boolean;
+}
 
 const said = <T>(text: string, details?: T) => ({ content: [{ type: "text" as const, text }], details });
 const handle = (name: string): string => (name === LEAD ? "@lead" : `@${name}`);
@@ -293,7 +353,7 @@ const message = (error: unknown): string =>
 /** Asks a yes/no question above any open overlay, such as the session picker. */
 async function confirmOverlay(
 	ctx: ExtensionContext,
-	view: typeof BoardView,
+	view: typeof BoardView & typeof CardsView,
 	title: string,
 	body: string,
 ): Promise<boolean> {
@@ -312,8 +372,10 @@ function blockedReason(name: string, waiting: readonly string[]): string {
 }
 
 const NAME = /^[A-Z][A-Za-z0-9]{0,31}$/;
+/** A name that can be written as a mention: a letter, then letters, digits, `_` or `-`, not ending in `-`. */
+const MENTION_NAME = /^[A-Za-z](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?$/;
 /** Mentions with a meaning of their own, and folders omp and this plugin keep next to the agents' transcripts. */
-const RESERVED = ["main", "lead", "all", "monitor", "swarm", "local", "changes", "blobs", "mcp"];
+const RESERVED = ["main", "lead", "all", "monitor", "swarm", "local", "changes", "blobs", "mcp", "you", "user"];
 
 /** The model and thinking level an agent last ran with, from its transcript. Switches made by a provider fallback do not count. */
 export function lastModel(entries: readonly { type: string }[]): { model?: string; level?: string } {
@@ -336,7 +398,7 @@ export function lastModel(entries: readonly { type: string }[]): { model?: strin
 function handedToLead(posts: readonly Post[], [a, b]: [string, string]): boolean {
 	for (let i = posts.length - 1; i >= 0; i--) {
 		const { from, to, text } = posts[i];
-		if (from === LEAD && (to.includes(a) || to.includes(b))) return false;
+		if ((from === LEAD || from === USER) && (to.includes(a) || to.includes(b))) return false;
 		if (from === a || from === b) {
 			const other = from === a ? b : a;
 			if (to.length !== 1 || to[0] !== other) return false;
@@ -356,16 +418,66 @@ function handedToLead(posts: readonly Post[], [a, b]: [string, string]): boolean
 export function register(
 	pi: ExtensionAPI,
 	omp: Omp,
-	view: typeof BoardView,
+	view: typeof BoardView & typeof CardsView,
 	keys: Pick<Values, "boardKey" | "dismissKey">,
 ): void {
 	const registry = () => pi.pi.AgentRegistry.global();
+
+	/** The main session's own file; `/new`, `/resume` and forks change it. */
+	function currentSessionFile(): string | undefined {
+		const main = registry().get(LEAD);
+		return (main?.session ? main.session.sessionFile : main?.sessionFile) ?? undefined;
+	}
 
 	/** Asked for on every use: `/new`, `/resume` and forks change the main session's file. */
 	function currentPath(): string {
 		const main = registry().get(LEAD);
 		const session = main?.session;
-		return boardPath(session ? session.sessionFile : main?.sessionFile, session?.sessionManager.getSessionId() ?? "");
+		return linkedBoard(
+			boardPath(session ? session.sessionFile : main?.sessionFile, session?.sessionManager.getSessionId() ?? ""),
+		);
+	}
+
+	/** The session file a board belongs to: `<session dir>/swarm/board.jsonl` → `<session dir>.jsonl`. */
+	function sessionFileOfBoard(path: string): string {
+		return `${dirname(dirname(path))}.jsonl`;
+	}
+
+	/** Session files of a room: the one that owns its board, then every session that linked to it. */
+	const rooms = new Map<string, { size: number; mtimeMs: number; files: string[] }>();
+	function roomSessions(board: string): string[] {
+		const stat = existsSync(board) ? statSync(board) : undefined;
+		const cached = rooms.get(board);
+		if (cached && cached.size === (stat?.size ?? -1) && cached.mtimeMs === (stat?.mtimeMs ?? -1)) return cached.files;
+		const files: string[] = [];
+		const add = (file: string | undefined) => {
+			if (file && !files.includes(file)) files.push(file);
+		};
+		add(sessionFileOfBoard(board));
+		if (stat) {
+			for (const line of readFileSync(board, "utf8").split("\n")) {
+				if (!line.startsWith('{"t":"session"')) continue;
+				try {
+					const entry = JSON.parse(line) as Entry;
+					if (entry.t === "session") add(entry.path);
+				} catch {
+					// A line cut short names no session.
+				}
+			}
+		}
+		rooms.set(board, { size: stat?.size ?? -1, mtimeMs: stat?.mtimeMs ?? -1, files });
+		return files;
+	}
+
+	/** The current session first, then the room's other sessions from newest to oldest. */
+	function wakeOrder(): string[] {
+		const current = currentSessionFile();
+		const files: string[] = current ? [current] : [];
+		const room = roomSessions(currentPath());
+		for (let i = room.length - 1; i >= 0; i--) {
+			if (!files.includes(room[i])) files.push(room[i]);
+		}
+		return files;
 	}
 
 	function openBoard(): Board | undefined {
@@ -375,6 +487,7 @@ export function register(
 
 	/** Read on every use, so that an edit applies at once. */
 	async function readConfig(cwd: string): Promise<Config> {
+		currentCwd = cwd;
 		const config = await loadConfig(
 			cwd,
 			pi.pi.getAgentDir(),
@@ -383,6 +496,45 @@ export function register(
 		);
 		statusLine = config.values.statusLine;
 		return config;
+	}
+
+	/** Turns swarm mode on: opens a room if there is none, or brings back a closed one. */
+	function openRoom(path: string): void {
+		const board = load(path);
+		if (!board) append(path, { t: "open", ts: Date.now(), title: "Room", task: "" });
+		else if (board.closed) append(path, { t: "room", ts: Date.now(), on: true });
+	}
+
+	/** Shows a hint about what to do next, in the terminal only. */
+	function notifyNext(ctx: ExtensionContext, template: string, path = ""): void {
+		if (ctx.mode !== "tui") return;
+		ctx.ui
+			.notify(template.replace("{key}", keys.boardKey || "/swarm board").replace("{path}", path), "info");
+	}
+
+	/** Writes a post as the user, waking whoever it mentions. */
+	async function postAsUser(text: string): Promise<{ ok: boolean; text: string }> {
+		const path = currentPath();
+		const board = openBoard();
+		if (!board) return { ok: false, text: "Swarm mode is off. Turn it on with /swarm." };
+		if (text.trim() === "") return { ok: false, text: "Write something first." };
+		const { postMaxChars } = (await readConfig(mainCtx?.cwd ?? currentCwd)).values;
+		if (text.length > postMaxChars) {
+			return { ok: false, text: `Too long: ${text.length} of ${postMaxChars} characters.` };
+		}
+		const { to, unknown, retired } = mentions(text, board.members);
+		let body = text;
+		if (to.length === 0) {
+			if (unknown.length > 0) return { ok: false, text: `No member called @${unknown[0]}.` };
+			if (retired.length > 0) return { ok: false, text: `@${retired[0]} is retired.` };
+			body = `@lead ${text}`;
+		}
+		const { post, board: after } = writePost(path, USER, body);
+		const outcome = await announce(post, after);
+		if (outcome.length === 0 && to.length === 1 && to[0] === USER) outcome.push("Shown to the user.");
+		lead.stopped = false;
+		refresh();
+		return { ok: true, text: [`Posted #${post.n}.`, ...outcome].join(" ") };
 	}
 
 	async function hostFacts(cwd: string): Promise<HostFacts> {
@@ -398,6 +550,9 @@ export function register(
 		}
 		const member = board?.members.find(known => known.name === ctx.agent.id);
 		if (!member) throw new Error("You are not a member of the open swarm.");
+		if (RESERVED.includes(member.name.toLowerCase())) {
+			throw new Error(`"${member.name}" is a reserved name and cannot post.`);
+		}
 		if (member.retired !== undefined) throw new Error(`You were retired: ${member.retired}. End your turn.`);
 		if (board?.closed) throw new Error("The swarm is closed. End your turn.");
 		return member.name;
@@ -419,7 +574,7 @@ export function register(
 		if (registry().get(to)?.status === "aborted") return "Stopped";
 		let session: Session | undefined;
 		try {
-			session = await omp.wake(to);
+			session = await omp.wake(to, wakeOrder());
 			if (!session) return "Not started";
 			const irc: IrcMessage = { id: randomUUID(), from, to, body, ts: Date.now() };
 			// Without a flag omp would also send the woken member's last words back as a private message. A relay
@@ -432,19 +587,29 @@ export function register(
 		}
 	}
 
-	/** Wakes everyone the post mentions; the result says how that went, by outcome. */
-	async function announce({ n, from, to, text, unknown, retired }: Post, board: Board): Promise<string[]> {
+	/** The message a member receives for a post. */
+	function postBody({ n, from, text }: Pick<Post, "n" | "from" | "text">): string {
 		const hint =
 			from === MONITOR
 				? "The plugin wrote this post, not an agent: act on it, but do not answer it."
-				: "Answer on the board with swarm_post. Read earlier posts with swarm_read.";
-		const body = `Board post #${n} from ${handle(from)}: ${text}\n(${hint})`;
+				: from === USER
+					? "The user wrote this post. Answer on the board with swarm_post and mention @You."
+					: "Answer on the board with swarm_post. Read earlier posts with swarm_read.";
+		return `Board post #${n} from ${handle(from)}: ${text}\n(${hint})`;
+	}
+
+	/** Wakes everyone the post mentions; the result says how that went, by outcome. */
+	async function announce({ n, from, to, text, unknown, retired }: Post, board: Board): Promise<string[]> {
+		const body = postBody({ n, from, text });
+		const targets = to.filter(name => name !== USER);
 		const outcomes = await Promise.all(
-			to.map(async name => {
-				const how = await deliver(from, name, body);
+			targets.map(async name => {
 				const member = board.members.find(known => known.name === name && known.retired === undefined);
-				const waiting = how === "Not started" && member ? waitsFor(board, member) : [];
-				return { name, how, waiting };
+				const running = registry().get(name)?.status === "running";
+				const waiting = member && from !== USER && !running ? waitsFor(board, member) : [];
+				if (waiting.length > 0) return { name, how: "Not started", waiting };
+				const how = await deliver(from, name, body);
+				return { name, how, waiting: [] };
 			}),
 		);
 		const lines: string[] = [];
@@ -461,6 +626,7 @@ export function register(
 		for (const [how, group] of byHow) lines.push(`${how}: ${group.join(", ")}.`);
 		if (retired.length > 0) lines.push(`Retired: ${retired.join(", ")} (mention the replacement).`);
 		if (unknown.length > 0) lines.push(`Unknown: ${unknown.map(name => `@${name}`).join(", ")}.`);
+		if (lines.length === 0 && to.includes(USER)) lines.push("Shown to the user.");
 		return lines;
 	}
 
@@ -473,6 +639,8 @@ export function register(
 
 	/** Session that already has the coordinator's rules in its conversation. */
 	let ruledSession: string | undefined;
+	/** Session file a plan approval's new session came from, until its first prompt. */
+	let previousSessionFile: string | undefined;
 	const feed = view.createFeed({ path: currentPath, agent: id => registry().get(id) });
 	const lead = { stopped: false, sawWork: false, reminded: false };
 	let mainCtx: ExtensionContext | undefined;
@@ -481,6 +649,9 @@ export function register(
 	let statusLine = true;
 	let dismissedAt = -1;
 	let widgetShown = false;
+	let statusShown: string | undefined;
+	let seen = 0;
+	let currentCwd = process.cwd();
 
 	/** Brings the status line and an open board up to date, and stops the clock when neither needs it. */
 	function refresh(): void {
@@ -489,6 +660,13 @@ export function register(
 		feed.refresh();
 		const board = feed.board();
 		const open = board !== undefined && !board.closed;
+		if (ctx.mode === "tui") {
+			const label = open ? "Swarm" : undefined;
+			if (label !== statusShown) {
+				statusShown = label;
+				ctx.ui.setStatus(PLUGIN, label);
+			}
+		}
 		const show = open && statusLine && board.posts.length !== dismissedAt;
 		if (show !== widgetShown && ctx.mode === "tui") {
 			widgetShown = show;
@@ -519,11 +697,19 @@ export function register(
 				return;
 			}
 			refresh();
-			await view.openScreen(ctx, { feed, keys: lists.keys, boardKey: keys.boardKey, signal: closing.signal });
+			await view.openScreen(ctx, {
+				feed,
+				keys: lists.keys,
+				boardKey: keys.boardKey,
+				signal: closing.signal,
+				post: postAsUser,
+				seen,
+			});
 		} catch (error) {
 			if (!closing.signal.aborted) throw error;
 		} finally {
 			if (screen === closing) screen = undefined;
+			seen = feed.board()?.posts.length ?? 0;
 			refresh();
 		}
 	}
@@ -532,7 +718,7 @@ export function register(
 	async function monitor(): Promise<void> {
 		const ctx = mainCtx;
 		const board = openBoard();
-		if (!ctx || !board || lead.reminded || lead.stopped || !ctx.isIdle()) return;
+		if (!ctx || !board || !activeJob(board) || lead.reminded || lead.stopped || !ctx.isIdle()) return;
 		if (ctx.getAsyncJobSnapshot()?.running.length) return;
 		const { quietMinutes } = (await readConfig(ctx.cwd)).values;
 		if (quietMinutes === 0) return;
@@ -577,13 +763,21 @@ export function register(
 		mainCtx = ctx;
 		screen?.abort(new Error("The session changed"));
 		// A new session starts without widgets, a branch keeps those of the session it left.
-		if (ctx.mode === "tui") ctx.ui.setWidget(PLUGIN, undefined);
+		if (ctx.mode === "tui") {
+			ctx.ui.setWidget(PLUGIN, undefined);
+			ctx.ui.setStatus(PLUGIN, undefined);
+		}
 		widgetShown = false;
+		statusShown = undefined;
 		dismissedAt = -1;
 		ruledSession = undefined;
+		previousSessionFile = undefined;
+		forgetLink();
+		rooms.clear();
 		Object.assign(lead, { stopped: false, sawWork: false, reminded: false });
 		await readConfig(ctx.cwd);
 		refresh();
+		seen = feed.board()?.posts.length ?? 0;
 	}
 
 	/**
@@ -682,7 +876,11 @@ export function register(
 	pi.on("session_clear", async (_event, ctx) => {
 		if (ctx.agent.kind === "main") await restoreRules(ctx);
 	});
-	pi.on("session_switch", (_event, ctx) => (ctx.agent.kind === "main" ? startMain(ctx) : undefined));
+	pi.on("session_switch", async (event, ctx) => {
+		if (ctx.agent.kind !== "main") return;
+		await startMain(ctx);
+		previousSessionFile = event.reason === "new" ? event.previousSessionFile : undefined;
+	});
 	pi.on("session_branch", async (_event, ctx) => {
 		if (ctx.agent.kind !== "main") return;
 		await startMain(ctx);
@@ -714,12 +912,82 @@ export function register(
 		if (level && level !== pi.getThinkingLevel()) pi.setThinkingLevel(level as Level);
 	}
 
+	/** After a plan approval that started a new session, points its board at the old room. */
+	async function carryRoom(ctx: ExtensionContext): Promise<{ message: Record<string, unknown> } | undefined> {
+		const previous = previousSessionFile;
+		previousSessionFile = undefined;
+		if (!previous) return undefined;
+		const entries = ctx.sessionManager.getEntries() as { type?: string; data?: { approvedPlanFilePath?: unknown } }[];
+		if (!entries.some(entry => entry.type === "mode_change" && entry.data?.approvedPlanFilePath)) return undefined;
+		const oldBoard = linkedBoard(boardPath(previous, ""));
+		if (!existsSync(oldBoard)) return undefined;
+		const current = currentSessionFile();
+		const raw = boardPath(current, registry().get(LEAD)?.session?.sessionManager.getSessionId() ?? "");
+		if (linkedBoard(raw) !== oldBoard) {
+			append(raw, { t: "link", ts: Date.now(), path: oldBoard });
+			forgetLink(raw);
+		}
+		// The room remembers every session that links to it, so its agents can be found after a resume.
+		if (current && !roomSessions(oldBoard).includes(current)) {
+			append(oldBoard, { t: "session", ts: Date.now(), path: current });
+			rooms.delete(oldBoard);
+		}
+		refresh();
+		const loaded = load(oldBoard);
+		seen = loaded?.posts.length ?? 0;
+		if (!loaded || loaded.closed) return undefined;
+		const id = ctx.sessionManager.getSessionId();
+		if (ruledSession === id) return undefined;
+		ruledSession = id;
+		const [config, host] = await Promise.all([readConfig(ctx.cwd), hostFacts(ctx.cwd)]);
+		return {
+			message: {
+				customType: "omp-swarm-rules",
+				content: `Rules for running this swarm:\n\n${rulesText(config, host)}`,
+				display: false,
+			},
+		};
+	}
+
+	pi.on("before_agent_start", async (event, ctx) => {
+		if (event.reason !== "prompt") return undefined;
+		if (ctx.agent.kind === "main") return carryRoom(ctx);
+		if (ctx.agent.parentId !== LEAD || ctx.agent.depth <= 0) return undefined;
+		const board = openBoard();
+		if (!board) return undefined;
+		const id = ctx.agent.id;
+		const key = id.toLowerCase();
+		if (RESERVED.includes(key) || !MENTION_NAME.test(id)) return undefined;
+		if (board.members.some(member => member.name.toLowerCase() === key)) return undefined;
+		if (board.members.some(member => member.group?.toLowerCase() === key)) return undefined;
+		const prompt = event.prompt.replace(/^Complete assignment thoroughly:[ \t]*\r?\n?/m, "").trim();
+		append(currentPath(), {
+			t: "member",
+			ts: Date.now(),
+			name: id,
+			duty: "helper",
+			agent: ctx.agent.name,
+			owns: prompt.slice(0, 300),
+			avoid: "Files other members own",
+			done: "Its answer to the lead",
+			joined: true,
+		});
+		refresh();
+		return {
+			message: {
+				customType: "omp-swarm-joined",
+				content: `You are also in this thread's room as @${id}. Your assignment and the way you report stay as they are. Use swarm_post only when another member must know or do something, and swarm_read to see what they posted.`,
+				display: false,
+			},
+		};
+	});
+
 	pi.on("before_subagent_spawn", async (event, ctx) => {
 		const board = ctx.agent.kind === "main" ? openBoard() : undefined;
 		if (!board || !event.spawnKey) return undefined;
 		// omp numbers a name that is taken; the board knows only the name without the number.
 		const taken = /^(.+)-\d+$/.exec(event.spawnKey)?.[1];
-		if (taken && board.members.some(member => member.name === taken)) {
+		if (taken && board.members.some(member => member.name === taken && !member.joined)) {
 			return {
 				block: true,
 				reason: `${taken} is already used in this session. Mention it to wake it, or open a member with another name.`,
@@ -829,28 +1097,46 @@ export function register(
 		const notes: string[] = [];
 		const members: Member[] = [];
 
-		const sessionFile = registry().get(LEAD)?.session?.sessionFile;
-		const transcripts = sessionFile
-			? await readdir(sessionFile.replace(/\.jsonl$/, "")).catch(() => [] as string[])
-			: [];
 		const taken = new Set([
 			...usedNames(path),
 			...registry()
 				.list()
 				.map(ref => ref.id.toLowerCase()),
-			...transcripts.filter(file => file.endsWith(".jsonl")).map(file => file.slice(0, -6).toLowerCase()),
 		]);
+		for (const file of roomSessions(path)) {
+			const transcripts = await readdir(file.replace(/\.jsonl$/, "")).catch(() => [] as string[]);
+			for (const name of transcripts) {
+				if (name.endsWith(".jsonl")) taken.add(name.slice(0, -6).toLowerCase());
+			}
+		}
 		const active = board?.members.filter(member => member.retired === undefined) ?? [];
+		const activeByName = new Map(active.map(member => [member.name.toLowerCase(), member]));
 		const names = new Map([...active, ...asked].map(member => [member.name.toLowerCase(), member.name]));
 		const memberNames = new Set([...(board?.members ?? []), ...asked].map(member => member.name.toLowerCase()));
 		const groups = new Set(active.map(member => member.group?.toLowerCase()));
+		const again: string[] = [];
 
 		for (const { name, group, checkedBy, after: askedAfter, ...rest } of asked) {
 			const key = name.toLowerCase();
+			const existing = activeByName.get(key);
 			if (!NAME.test(name) || RESERVED.includes(key)) {
 				errors.push(`"${name}" cannot be a name: use CamelCase letters and digits, and none of omp's own names.`);
 			} else if (members.some(member => member.name.toLowerCase() === key)) {
 				errors.push(`${name} is in the list twice.`);
+			} else if (existing) {
+				if (registry().get(existing.name)?.status === "aborted") {
+					errors.push(
+						`${existing.name} was stopped and cannot be woken. Retire it with swarm_close and open a member with another name.`,
+					);
+				} else if (existing.duty !== rest.duty) {
+					if (!existing.joined) {
+						errors.push(
+							`${existing.name} is a ${existing.duty} in this room; give it ${existing.duty} work, or open a member with another name.`,
+						);
+					} else if (!duties[rest.duty]) {
+						errors.push(`${name}: no duty "${rest.duty}". Duties: ${Object.keys(duties).join(", ")}.`);
+					}
+				}
 			} else if (taken.has(key)) errors.push(`${name} is already used in this session; pick another name.`);
 			else if (groups.has(key)) errors.push(`${name} is a group; a member needs a name of its own.`);
 			if (group !== undefined) {
@@ -872,6 +1158,20 @@ export function register(
 				if (!named || named === name) {
 					errors.push(`${name}: after must name other members, not "${written}".`);
 				} else if (!after.includes(named)) after.push(named);
+			}
+
+			if (existing) {
+				again.push(existing.name);
+				members.push({
+					...rest,
+					name: existing.name,
+					agent: existing.agent,
+					role: existing.role,
+					group: group ?? existing.group,
+					checkedBy: checks,
+					...(after.length > 0 ? { after } : {}),
+				});
+				continue;
 			}
 
 			const duty = duties[rest.duty];
@@ -919,12 +1219,12 @@ export function register(
 		}
 
 		const limit = memberLimit(config.values, host.maxConcurrency);
-		if (limit > 0 && active.length + asked.length > limit) {
-			errors.push(
-				`${active.length + asked.length} members, and the limit is ${limit}. Use fewer, or retire members that are done.`,
-			);
+		const counted = active.filter(member => !member.joined).length;
+		const fresh = new Set(asked.map(member => member.name.toLowerCase()).filter(key => !activeByName.has(key))).size;
+		if (limit > 0 && counted + fresh > limit) {
+			errors.push(`${counted + fresh} members, and the limit is ${limit}. Use fewer, or retire members that are done.`);
 		}
-		return { members, errors, notes, host };
+		return { members, errors, notes, host, again };
 	}
 
 	pi.registerTool({
@@ -939,13 +1239,15 @@ export function register(
 			const { title, task, members: asked } = params as { title: string; task: string; members: OpenMember[] };
 			if (ctx.agent.kind !== "main") throw new Error("Only the coordinator can open a swarm.");
 			const path = currentPath();
-			const board = openBoard();
+			const existing = load(path);
 			const config = await readConfig(ctx.cwd);
-			const { members, errors, notes, host } = await admit(asked, board, path, config, ctx.cwd);
+			const { members, errors, notes, host, again } = await admit(asked, existing, path, config, ctx.cwd);
 			if (errors.length > 0) throw new Error(`Nothing was written:\n${errors.map(line => `- ${line}`).join("\n")}`);
+			openRoom(path);
+			const board = openBoard();
 
 			const ts = Date.now();
-			if (!board) append(path, { t: "open", ts, title, task });
+			if (!board || !activeJob(board)) append(path, { t: "job", ts, title, task });
 			// All members first: a brief mentions members that come later in the list.
 			for (const member of members) append(path, { t: "member", ts, ...member });
 			const waiters = new Map<string, string[]>();
@@ -956,6 +1258,7 @@ export function register(
 					waiters.set(target, list);
 				}
 			}
+			const briefUids = new Map<string, string>();
 			for (const { name, owns, avoid, done, checkout, checkedBy, after } of members) {
 				const lines = [`@${name} You own: ${owns}`, `Do not touch: ${avoid}`, `Done when: ${done}`];
 				if (checkout) lines.push(`Work in: ${checkout}`);
@@ -967,22 +1270,44 @@ export function register(
 						`Waiting for you: ${waiting.join(", ")}. Mention it as soon as what it needs is ready, not before: that starts it.`,
 					);
 				}
-				append(path, { t: "post", ts: Date.now(), uid: randomUUID(), from: LEAD, text: lines.join("\n") });
+				const uid = randomUUID();
+				append(path, { t: "post", ts: Date.now(), uid, from: LEAD, text: lines.join("\n") });
+				briefUids.set(name, uid);
 			}
 			const openedBoard = load(path);
 			const last = openedBoard?.posts.length ?? 0;
 			const first = last - members.length + 1;
+			const againSet = new Set(again);
+			const wokenAgain: string[] = [];
+			const unstartedAgain: string[] = [];
+			const failedAgain: string[] = [];
+			const waitingAgain: { name: string; waits: string[]; exists: boolean }[] = [];
+			for (const name of again) {
+				const member = openedBoard?.members.find(known => known.name === name);
+				if (!openedBoard || !member) continue;
+				const waits = waitsFor(openedBoard, member);
+				if (waits.length > 0) {
+					waitingAgain.push({ name, waits, exists: registry().get(name) !== undefined });
+					continue;
+				}
+				const post = openedBoard.posts.find(known => known.uid === briefUids.get(name));
+				if (!post) continue;
+				const how = await deliver(LEAD, name, postBody(post));
+				if (how === "Woken" || how === "Working already") wokenAgain.push(name);
+				else if (how === "Not started") unstartedAgain.push(name);
+				else failedAgain.push(`${how}: ${name}.`);
+			}
 			const openedNames = new Set(members.map(member => member.name));
-			const existing = new Map<string, string[]>();
+			const existingWaiters = new Map<string, string[]>();
 			for (const member of members) {
 				for (const target of member.after ?? []) {
 					if (openedNames.has(target)) continue;
-					const list = existing.get(target) ?? [];
+					const list = existingWaiters.get(target) ?? [];
 					list.push(member.name);
-					existing.set(target, list);
+					existingWaiters.set(target, list);
 				}
 			}
-			for (const [target, list] of existing) {
+			for (const [target, list] of existingWaiters) {
 				const { post, board: after } = writePost(
 					path,
 					LEAD,
@@ -993,20 +1318,28 @@ export function register(
 			Object.assign(lead, { stopped: false, reminded: false });
 			refresh();
 
+			const fresh = members.filter(member => !againSet.has(member.name));
 			const openedMembers = new Map((openedBoard?.members ?? []).map(member => [member.name, member]));
 			const waitingFor = new Map(
-				members.map(member => {
+				fresh.map(member => {
 					const known = openedMembers.get(member.name);
 					return [member.name, openedBoard && known ? waitsFor(openedBoard, known) : []] as const;
 				}),
 			);
-			const ready = members.filter(member => (waitingFor.get(member.name) ?? []).length === 0);
-			const waiting = members.filter(member => (waitingFor.get(member.name) ?? []).length > 0);
+			const ready = fresh.filter(member => (waitingFor.get(member.name) ?? []).length === 0);
+			const waiting = fresh.filter(member => (waitingFor.get(member.name) ?? []).length > 0);
+			const spawnable = [
+				...ready.map(({ name, agent, role }) => ({ name, agent, role })),
+				...unstartedAgain.map(name => {
+					const member = openedMembers.get(name);
+					return { name, agent: member?.agent ?? "", role: member?.role };
+				}),
+			];
 			const lines = [`Posted ${members.length === 1 ? `brief #${last}` : `briefs #${first} to #${last}`}.`];
-			if (ready.length > 0) {
+			if (spawnable.length > 0) {
 				lines[0] += " Now spawn them with the task tool, using these exact names and agent types.";
 				lines.push(
-					...ready.map(({ name, agent, role }) => `- ${name}: agent ${agent}${role ? ` (@${role}, set for you)` : ""}`),
+					...spawnable.map(({ name, agent, role }) => `- ${name}: agent ${agent}${role ? ` (@${role}, set for you)` : ""}`),
 				);
 			}
 			if (waiting.length > 0) {
@@ -1018,17 +1351,33 @@ export function register(
 					),
 				);
 			}
+			if (waitingAgain.length > 0) {
+				lines.push("Already in the room, waiting:");
+				lines.push(
+					...waitingAgain.map(({ name, waits, exists }) =>
+						exists
+							? `- ${name}: waits for ${waits.join(", ")}; it will be woken when they hand over. Do not spawn it again.`
+							: `- ${name}: waits for ${waits.join(", ")}; spawn it after they hand over.`,
+					),
+				);
+			}
+			for (const name of wokenAgain) lines.push(`Woken with new work: ${name}. Do not spawn them again.`);
+			lines.push(...failedAgain);
 			lines.push(...notes);
 			const session = ctx.sessionManager.getSessionId();
 			if (ruledSession !== session) {
 				ruledSession = session;
 				lines.push("", "Rules for running this swarm:", "", rulesText(config, host));
 			}
-			return said<OpenDetails>(lines.join("\n"), { title: board?.title ?? title, members });
+			return said<OpenDetails>(lines.join("\n"), {
+				title: openedBoard?.title ?? title,
+				members,
+				...(again.length > 0 ? { again } : {}),
+			});
 		},
-		renderResult: ({ content, details }) =>
+		renderResult: ({ content, details }, { expanded }) =>
 			details
-				? view.openedView(details as OpenDetails, () => mainCtx && showBoard(mainCtx))
+				? view.openedView(details as OpenDetails, () => mainCtx && showBoard(mainCtx), expanded)
 				: view.answerView(content),
 	});
 
@@ -1036,7 +1385,7 @@ export function register(
 		name: "swarm_post",
 		label: "Post to the board",
 		description:
-			"Write a post on the swarm's board. Whoever it mentions (@Name, @Group, @lead, @all) is woken with it; without a mention nobody is.",
+			"Write a post on the swarm's board. Whoever it mentions (@Name, @Group, @lead, @You, @all) is woken with it; without a mention nobody is.",
 		parameters: { type: "object", properties: { text: string("Markdown") }, required: ["text"] },
 		approval: "read",
 		loadMode: "essential",
@@ -1070,10 +1419,14 @@ export function register(
 				outcome = [`${b} was not woken: you two have exchanged ${pingPongLimit} posts, so @lead decides. End your turn.`];
 			} else outcome = await announce(post, board);
 			if (from === LEAD) refresh();
-			return said<PostDetails>(
-				[`Post #${post.n}.`, ...(outcome.length > 0 ? outcome : ["Nobody was mentioned, so nobody was woken."])].join(" "),
-				{ n: post.n, from, to: post.to, text },
-			);
+			const summary = outcome.length > 0 ? outcome.join(" ") : "Nobody was mentioned, so nobody was woken.";
+			return said<PostDetails>(`Post #${post.n}. ${summary}`, {
+				n: post.n,
+				from,
+				to: post.to,
+				text,
+				outcome: summary,
+			});
 		},
 		renderCall: args => view.postView({ from: undefined, to: [], text: (args as { text?: string }).text ?? "" }, false),
 		renderResult: ({ content, details }, { expanded }) =>
@@ -1094,6 +1447,8 @@ export function register(
 		},
 		approval: "read",
 		loadMode: "essential",
+		// The result is drawn in place of the call. omp's own tools use this flag; the type leaves it out.
+		...{ mergeCallAndResult: true },
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const { since, from } = params as { since?: number; from?: string };
 			const path = currentPath();
@@ -1130,8 +1485,10 @@ export function register(
 			}
 
 			const lines: string[] = [];
-			const brief = board.posts.find(post => post.from === LEAD && post.text.startsWith(`@${me} You own:`));
-			if (brief && read === undefined && brief.n > last) lines.push(`Your assignment, #${brief.n}:\n${brief.text}`);
+			const brief = board.posts.findLast(post => post.from === LEAD && post.text.startsWith(`@${me} You own:`));
+			if (brief && brief.n > (read ?? 0) && brief.n > last) {
+				lines.push(`Your assignment, #${brief.n}:\n${brief.text}`);
+			}
 			lines.push(...(shown.length > 0 ? shown : ["No unread posts."]));
 			if (left > 0) lines.push(`${left} more post(s): call swarm_read again${moved ? "" : ` with since: ${last}`}.`);
 			const posted = new Set(board.posts.map(post => post.from));
@@ -1152,18 +1509,29 @@ export function register(
 				const label = state === "waiting" ? `waiting for ${waiting.join(", ")}` : state;
 				return `- @${member.name} (${about.join(", ")}): ${label}`;
 			});
-			return said([...lines, `Members:\n${members.join("\n")}`].join("\n\n"));
+			const details: ReadDetails = {
+				count: shown.length,
+				first: shown.length > 0 ? wanted[0].n : undefined,
+				last: shown.length > 0 ? last : undefined,
+				left,
+			};
+			return said<ReadDetails>([...lines, `Members:\n${members.join("\n")}`].join("\n\n"), details);
 		},
+		renderCall: () => view.answerView([{ type: "text", text: "Read the board" }]),
+		renderResult: ({ content, details }, { expanded }) =>
+			details ? view.readView(details as ReadDetails, content, expanded) : view.answerView(content),
 	});
 
 	pi.registerTool({
 		name: "swarm_close",
 		label: "Close swarm",
 		description:
-			"Retire members (`retire`) or close the board when the work is done (`finish`). Only the coordinator (main agent) can call it.",
+			"Retire members (`retire`) or finish the current job (`finish`). Only the coordinator (main agent) can call it.",
 		parameters: CLOSE_PARAMS,
 		approval: "read",
 		loadMode: "essential",
+		// The result is drawn in place of the call. omp's own tools use this flag; the type leaves it out.
+		...{ mergeCallAndResult: true },
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const { retire = [], finish, score, why } = params as {
 				retire?: { name: string; reason: string }[];
@@ -1172,9 +1540,14 @@ export function register(
 				why?: string;
 			};
 			if (ctx.agent.kind !== "main") throw new Error("Only the coordinator can close a swarm.");
-			const board = openBoard();
+			const path = currentPath();
+			const loaded = load(path);
+			if (!loaded) throw new Error("No open swarm.");
+			const board = loaded.closed && finish ? undefined : loaded;
 			if (!board) throw new Error("No open swarm.");
 			if (retire.length === 0 && !finish) throw new Error("Pass `retire`, `finish: true`, or both.");
+			const job = activeJob(board);
+			if (finish && !job) throw new Error("No job is running.");
 			const members = retire.map(({ name, reason }) => {
 				const wanted = name.replace(/^@/, "").toLowerCase();
 				const member = board.members.find(known => known.name.toLowerCase() === wanted && known.retired === undefined);
@@ -1189,30 +1562,66 @@ export function register(
 				throw new Error("Nothing was written: `score` goes from 1 to 10.");
 			}
 
-			const path = currentPath();
 			const ts = Date.now();
 			for (const { name, reason } of members) append(path, { t: "retire", ts, name, reason });
-			if (finish) append(path, { t: "close", ts, score, why });
-			const stopped = finish
-				? board.members.filter(member => member.retired === undefined).map(member => member.name)
-				: members.map(({ name }) => name);
-			stopJobs(ctx, stopped);
+			if (finish) append(path, { t: "done", ts, score, why });
+			stopJobs(
+				ctx,
+				members.map(({ name }) => name),
+			);
 			refresh();
 			const lines = members.length > 0 ? [`Retired: ${members.map(({ name }) => name).join(", ")}.`] : [];
-			if (!finish && members.length > 0) {
+			if (!finish && !board.closed && members.length > 0) {
 				const after = load(path);
 				if (after) {
 					for (const member of after.members) {
-						if (member.retired !== undefined || registry().get(member.name)) continue;
-						if (waitsFor(board, member).length > 0 && waitsFor(after, member).length === 0) {
+						if (member.retired !== undefined) continue;
+						if (waitsFor(board, member).length === 0 || waitsFor(after, member).length > 0) continue;
+						if (registry().get(member.name)) {
+							const how = await deliver(
+								LEAD,
+								member.name,
+								"Everyone you waited for has handed over. Start your work.",
+							);
+							if (how === "Woken" || how === "Working already") lines.push(`Woken: ${member.name}.`);
+							else if (how === "Not started") lines.push(`Can start now: ${member.name}. Spawn it with task.`);
+							else lines.push(`${how}: ${member.name}.`);
+						} else {
 							lines.push(`Can start now: ${member.name}. Spawn it with task.`);
 						}
 					}
 				}
 			}
-			if (finish) lines.push("The swarm is closed.");
-			return said(lines.join(" "));
+			if (finish) {
+				lines.push("The job is done. The room stays open and its members sleep.");
+				const retired = new Set(members.map(({ name }) => name));
+				const still = board.members
+					.filter(
+						member =>
+							member.retired === undefined &&
+							!retired.has(member.name) &&
+							registry().get(member.name)?.status === "running",
+					)
+					.map(({ name }) => name);
+				if (still.length > 0) {
+					lines.push(
+						`Still working: ${still.join(", ")}. Retire ${still.length === 1 ? "it" : "them"} if ${still.length === 1 ? "it is" : "they are"} not needed.`,
+					);
+				}
+			}
+			const details: CloseDetails = {
+				title: job?.title ?? board.title,
+				score,
+				why,
+				ms: finish && job ? ts - job.openedAt : undefined,
+				retired: members,
+				finish: !!finish,
+			};
+			return said<CloseDetails>(lines.join(" "), details);
 		},
+		renderCall: () => view.answerView([{ type: "text", text: "Close swarm" }]),
+		renderResult: ({ content, details }, { expanded }) =>
+			details ? view.closedView(details as CloseDetails, expanded) : view.answerView(content),
 	});
 
 	pi.registerTool({
@@ -1223,6 +1632,8 @@ export function register(
 		parameters: AMBIGUITY_PARAMS,
 		approval: "read",
 		loadMode: "essential",
+		// The result is drawn in place of the call. omp's own tools use this flag; the type leaves it out.
+		...{ mergeCallAndResult: true },
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			const { request, facts, answers, extra = [], confirmed = [] } = params as {
 				request: string;
@@ -1254,8 +1665,15 @@ export function register(
 					if (signal?.aborted) throw error;
 					const reason = timeout.aborted ? `no answer in ${values.judgeTimeoutSeconds} seconds` : message(error);
 					const list = asked.map(({ id, question }) => `- ${id}: ${question}`).join("\n");
-					return said(
+					const details: ClarityDetails = {
+						settled: questions.length - asked.length,
+						total: questions.length,
+						open: asked.map(point => ({ ...point, score: 0 })),
+						judged: false,
+					};
+					return said<ClarityDetails>(
 						`Judge unavailable (${reason}). Score these yourself against the same questions, and tell the user the judge was not used.\n${list}`,
+						details,
 					);
 				}
 			}
@@ -1264,10 +1682,19 @@ export function register(
 				.filter(({ score }) => score < values.settledAt)
 				.sort((a, b) => a.score - b.score);
 			const settled = `Settled ${questions.length - open.length}/${questions.length}.`;
-			if (open.length === 0) return said(`${settled} Write the plan.`);
+			const details: ClarityDetails = {
+				settled: questions.length - open.length,
+				total: questions.length,
+				open,
+				judged: true,
+			};
+			if (open.length === 0) return said<ClarityDetails>(`${settled} Write the plan.`, details);
 			const list = open.map(({ id, question, score }) => `- ${id} ${score.toFixed(2)}: ${question}`);
-			return said([settled, ...list].join("\n"));
+			return said<ClarityDetails>([settled, ...list].join("\n"), details);
 		},
+		renderCall: () => view.answerView([{ type: "text", text: "Check for ambiguity" }]),
+		renderResult: ({ content, details }, { expanded }) =>
+			details ? view.clarityView(details as ClarityDetails, content, expanded) : view.answerView(content),
 	});
 
 	// ─── Commands ──────────────────────────────────────────────────────────
@@ -1310,82 +1737,114 @@ export function register(
 		}
 	}
 
-	/** Ends the open swarm in favour of a new one: nobody is woken by it any more. */
-	function supersede(ctx: ExtensionCommandContext, board: Board): void {
-		const path = currentPath();
-		const ts = Date.now();
-		const active = board.members.filter(member => member.retired === undefined);
-		stopJobs(ctx, active.map(({ name }) => name));
-		for (const { name } of active) append(path, { t: "retire", ts, name, reason: "superseded" });
-		append(path, { t: "close", ts, why: "superseded" });
-		refresh();
-	}
-
-	async function editConfig(ctx: ExtensionCommandContext): Promise<void> {
-		const files: Record<string, string> = { "For me (all projects)": userFile(pi.pi.getAgentDir()) };
-		if (await omp.projectTrusted()) files["For this project"] = projectFile(ctx.cwd);
-		if (!ctx.hasUI) {
-			process.stdout.write(`${Object.values(files).join("\n")}\n`);
+	/** Turns swarm mode off, stopping whoever is running after asking. */
+	async function turnOff(ctx: ExtensionCommandContext): Promise<void> {
+		const board = openBoard();
+		if (!board) {
+			ctx.ui.notify("Swarm mode is already off.", "info");
 			return;
 		}
-		const choice = await ctx.ui.select("Edit swarm config", Object.keys(files));
-		const path = choice ? files[choice] : undefined;
-		if (!path) return;
-		const defaults = await defaultsText();
-		const commented = defaults.replace(/^(?!#|$)/gm, "# ");
-		let text: string | undefined = await readFile(path, "utf8").catch(() => commented);
-		while (true) {
-			text = await ctx.ui.editor("swarm.yml", text);
-			if (text === undefined) return;
-			const { warnings } = mergeLists([
-				{ source: "defaults.yml", text: defaults },
-				{ source: path, text },
-			]);
-			if (warnings.length === 0) break;
-			ctx.ui.notify(warnings.join("\n"), "error");
+		const running = board.members.filter(
+			member => member.retired === undefined && registry().get(member.name)?.status === "running",
+		);
+		if (running.length > 0) {
+			const yes = await ctx.ui.confirm(
+				"Turn swarm mode off?",
+				`This stops ${running.map(({ name }) => name).join(", ")}. The posts and the members stay; /swarm brings the room back.`,
+			);
+			if (!yes) return;
 		}
-		await mkdir(dirname(path), { recursive: true });
-		await writeFile(path, text);
-		ctx.ui.notify(`Saved ${path}. Simple values are in /settings, Plugins, ${PLUGIN}.`, "info");
+		stopJobs(
+			ctx,
+			running.map(({ name }) => name),
+		);
+		append(currentPath(), { t: "room", ts: Date.now(), on: false });
+		pi.sendMessage(
+			{
+				customType: "omp-swarm-rules",
+				content:
+					"Swarm mode is off. The swarm rules above no longer apply: do not call swarm tools until the user turns it on again.",
+				display: false,
+			},
+			{ deliverAs: ctx.isIdle() ? "nextTurn" : "aside" },
+		);
+		ruledSession = undefined;
+		refresh();
+		notifyNext(ctx, NEXT.off);
 	}
 
 	pi.registerCommand("swarm", {
 		description: "Split a task between agents that talk on one board (board, config, or a task)",
 		getArgumentCompletions: prefix =>
-			[
-				{ value: "board", label: "board", description: "Open the board" },
-				{ value: "config", label: "config", description: "Edit duties, prompts and keys" },
-			].filter(({ value }) => value.startsWith(prefix.trim())),
+			Object.entries(COMPLETIONS)
+				.map(([value, description]) => ({ value, label: value, description }))
+				.filter(({ value }) => value.startsWith(prefix.trim())),
 		handler: async (args, ctx) => {
 			const task = args.trim();
 			if (task === "board") return showBoard(ctx);
-			if (task === "config") return editConfig(ctx);
-			if (task === "") {
-				ctx.ui.notify("Usage: /swarm <task>, /swarm board or /swarm config", "info");
+			if (task === "config") {
+				return editConfig(ctx, {
+					agentDir: pi.pi.getAgentDir(),
+					trusted: await omp.projectTrusted(),
+					host: () => hostFacts(ctx.cwd),
+					rewrite: (path, source, target) => omp.rewrite(path, source, target),
+				});
+			}
+			if (task === "off") return turnOff(ctx);
+			if (task === "help") {
+				if (ctx.mode === "tui") {
+					await ctx.ui.custom<void>((_ui, _theme, _keybindings, done) => view.helpView(HELP, done), {
+						overlay: true,
+					});
+				} else {
+					ctx.ui.notify(HELP, "info");
+				}
 				return;
 			}
-			if (ctx.sessionModes?.getState().plan.status === "active") {
+			const postText = task === "post" ? "" : task.startsWith("post ") ? task.slice(5) : undefined;
+			if (postText !== undefined && (openBoard() || postText.trimStart().startsWith("@"))) {
+				const result = await postAsUser(postText);
+				ctx.ui.notify(result.text, result.ok ? "info" : "error");
+				return;
+			}
+			if (task === "") {
+				if (openBoard()) return showBoard(ctx);
+				const modes = ctx.sessionModes?.getState();
+				if (modes?.plan.status === "active") {
+					ctx.ui.notify("Exit plan mode first.", "error");
+					return;
+				}
+				if (modes?.vibe.status === "active") {
+					ctx.ui.notify("Exit vibe mode first.", "error");
+					return;
+				}
+				openRoom(currentPath());
+				await restoreRules(ctx);
+				refresh();
+				notifyNext(ctx, NEXT.on);
+				return;
+			}
+			const modes = ctx.sessionModes?.getState();
+			if (modes?.plan.status === "active") {
 				ctx.ui.notify("Exit plan mode first.", "error");
 				return;
 			}
-			const board = openBoard();
-			if (board) {
-				const again = await ctx.ui.confirm(
-					"A swarm is still open",
-					"Start another one? The current board will be closed; its members stop being woken.",
-				);
-				if (!again) return;
-				supersede(ctx, board);
+			if (modes?.vibe.status === "active") {
+				ctx.ui.notify("Exit vibe mode first.", "error");
+				return;
 			}
+			openRoom(currentPath());
 			const session = ctx.sessionManager.getSessionId();
 			const previous = ruledSession;
+			const ruled = ruledSession === session;
 			ruledSession = session;
 			try {
-				await send(ctx, (config, host) => swarmPrompt(task, config, host));
+				await send(ctx, (config, host) => swarmPrompt(task, config, host, ruled));
 			} catch (error) {
 				if (ruledSession === session) ruledSession = previous;
 				throw error;
 			}
+			notifyNext(ctx, NEXT.task);
 		},
 	});
 
@@ -1396,12 +1855,19 @@ export function register(
 				ctx.ui.notify("/swarm-plan needs the interactive omp terminal", "error");
 				return;
 			}
+			let task = args.trim();
+			if (task === "") {
+				const answer = await ctx.ui.input("What should the swarm plan?", "Empty: what this conversation is about");
+				if (answer === undefined) return;
+				task = answer.trim();
+			}
 			const entered = await ctx.sessionModes.set({ mode: "plan", action: "enter" });
 			if (!entered.ok) {
 				ctx.ui.notify(entered.message, "error");
 				return;
 			}
-			await send(ctx, (config, host) => planPrompt(args.trim(), config, host));
+			await send(ctx, (config, host) => planPrompt(task, config, host));
+			notifyNext(ctx, NEXT.plan);
 		},
 	});
 
@@ -1419,5 +1885,5 @@ export default async function ompSwarm(pi: ExtensionAPI): Promise<void> {
 	const cwd = process.cwd();
 	const { values } = await loadConfig(cwd, pi.pi.getAgentDir(), await omp.stored(cwd), await omp.projectTrusted());
 	// Imported here so that the tests, which have no omp to draw with, can load this file.
-	register(pi, omp, await import("./board"), values);
+	register(pi, omp, { ...(await import("./board")), ...(await import("./cards")) }, values);
 }

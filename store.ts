@@ -20,6 +20,8 @@ import { dirname, join } from "node:path";
 export const LEAD = "Main";
 /** Author of the plugin's own posts. */
 export const MONITOR = "Monitor";
+/** Author of posts the user writes on the board. */
+export const USER = "You";
 
 export interface Member {
 	name: string;
@@ -37,6 +39,8 @@ export interface Member {
 	checkout?: string;
 	/** Members that must hand over before this one starts. */
 	after?: string[];
+	/** Joined the room on its own, not through swarm_open. */
+	joined?: boolean;
 }
 
 export type Entry =
@@ -48,7 +52,15 @@ export type Entry =
 	| { t: "read"; ts: number; name: string; n: number }
 	/** `paused` holds the provider's error; without it the member runs again. */
 	| { t: "state"; ts: number; name: string; paused?: string }
-	| { t: "close"; ts: number; score?: number; why?: string };
+	| { t: "close"; ts: number; score?: number; why?: string }
+	/** Turns the room's mode on or off. */
+	| { t: "room"; ts: number; on: boolean }
+	| { t: "job"; ts: number; title: string; task: string }
+	| { t: "done"; ts: number; score?: number; why?: string }
+	/** The room lives in another board file; {@link linkedBoard} follows it. */
+	| { t: "link"; ts: number; path: string }
+	/** A session that linked to this room, for finding its agents after a resume. */
+	| { t: "session"; ts: number; path: string };
 
 export interface Mentions {
 	to: string[];
@@ -68,6 +80,19 @@ export interface BoardMember extends Member {
 	openedAt: number;
 	retired?: string;
 	paused?: string;
+	/** Post count when the member joined the room. */
+	since: number;
+	/** Post count when the member was last given work. */
+	assigned: number;
+}
+
+export interface Job {
+	title: string;
+	task: string;
+	openedAt: number;
+	/** Post count when the job started. */
+	from: number;
+	done?: { ts: number; at: number; score?: number; why?: string };
 }
 
 export interface Board {
@@ -77,7 +102,15 @@ export interface Board {
 	members: BoardMember[];
 	posts: Post[];
 	reads: Record<string, number>;
+	/** The room's mode is off while this is set. */
 	closed?: { ts: number; score?: number; why?: string };
+	jobs: Job[];
+}
+
+/** The job the room is working on now, if any. */
+export function activeJob(board: Board): Job | undefined {
+	const job = board.jobs.at(-1);
+	return job && !job.done ? job : undefined;
 }
 
 export function boardPath(mainSessionFile: string | null | undefined, sessionId: string): string {
@@ -140,6 +173,7 @@ export function mentions(text: string, members: readonly (Member & { retired?: s
 		else if (named?.retired !== undefined) retired.add(named.name);
 		else if (named) to.add(named.name);
 		else if (group.length > 0) for (const member of group) to.add(member.name);
+		else if (wanted === "you" || wanted === "user") to.add(USER);
 		else unknown.add(name);
 	}
 	return { to: [...to], unknown: [...unknown], retired: [...retired] };
@@ -159,7 +193,15 @@ export class BoardFold {
 		}
 		if (entry?.t === "open") {
 			const { title, task, ts } = entry;
-			this.#board = { title, task, openedAt: ts, members: [], posts: [], reads: {} };
+			this.#board = {
+				title,
+				task,
+				openedAt: ts,
+				members: [],
+				posts: [],
+				reads: {},
+				jobs: task !== "" ? [{ title, task, openedAt: ts, from: 0 }] : [],
+			};
 			return;
 		}
 		const board = this.#board;
@@ -167,7 +209,21 @@ export class BoardFold {
 		switch (entry?.t) {
 			case "member": {
 				const { t: _t, ts, ...member } = entry;
-				board.members.push({ ...member, openedAt: ts });
+				const at = board.members.findIndex(known => known.name === member.name && known.retired === undefined);
+				if (at >= 0) {
+					const old = board.members[at];
+					const next: BoardMember = {
+						...member,
+						openedAt: old.openedAt,
+						since: old.since,
+						assigned: board.posts.length,
+					};
+					if (old.paused !== undefined) next.paused = old.paused;
+					board.members[at] = next;
+				} else {
+					const since = activeJob(board)?.from ?? board.posts.length;
+					board.members.push({ ...member, openedAt: ts, since, assigned: board.posts.length });
+				}
 				break;
 			}
 			case "post": {
@@ -191,8 +247,29 @@ export class BoardFold {
 			case "read":
 				board.reads[entry.name] = Math.max(entry.n, board.reads[entry.name] ?? 0);
 				break;
-			case "close":
+			case "close": {
 				board.closed = { ts: entry.ts, score: entry.score, why: entry.why };
+				const current = activeJob(board);
+				if (current) current.done = { ts: entry.ts, at: board.posts.length, score: entry.score, why: entry.why };
+				break;
+			}
+			case "room":
+				if (entry.on) delete board.closed;
+				else board.closed = { ts: entry.ts };
+				break;
+			case "job": {
+				const current = activeJob(board);
+				if (current) current.done = { ts: entry.ts, at: board.posts.length };
+				board.jobs.push({ title: entry.title, task: entry.task, openedAt: entry.ts, from: board.posts.length });
+				board.title = entry.title;
+				board.task = entry.task;
+				break;
+			}
+			case "done": {
+				const current = activeJob(board);
+				if (current) current.done = { ts: entry.ts, at: board.posts.length, score: entry.score, why: entry.why };
+				break;
+			}
 		}
 	}
 
@@ -205,7 +282,15 @@ export class BoardFold {
 	/** A new object each time, holding the same post objects. */
 	snapshot(): Board | undefined {
 		const board = this.#board;
-		return board && { ...board, members: [...board.members], posts: [...board.posts], reads: { ...board.reads } };
+		return (
+			board && {
+				...board,
+				members: [...board.members],
+				posts: [...board.posts],
+				reads: { ...board.reads },
+				jobs: board.jobs.map(job => ({ ...job, done: job.done && { ...job.done } })),
+			}
+		);
 	}
 }
 
@@ -219,9 +304,47 @@ export function load(path: string): Board | undefined {
 	return existsSync(path) ? fold(readFileSync(path, "utf8")) : undefined;
 }
 
+/** Resolved room board per raw board path, so a refresh does not read the board again to find its link. */
+const links = new Map<string, string>();
+
+/** Forgets a cached link: one raw board path, or all of them after the session changes. */
+export function forgetLink(path?: string): void {
+	if (path === undefined) links.clear();
+	else links.delete(path);
+}
+
+/**
+ * Follows `link` entries to the board that holds the room; `path` when there is none or the target is gone.
+ * The resolved path is remembered per raw path, including for a board with no link.
+ */
+export function linkedBoard(path: string, seen = new Set<string>()): string {
+	if (seen.has(path)) return path;
+	const cached = links.get(path);
+	if (cached !== undefined && (cached === path || existsSync(cached))) return cached;
+	if (!existsSync(path)) {
+		links.set(path, path);
+		return path;
+	}
+	seen.add(path);
+	let target: string | undefined;
+	for (const line of readFileSync(path, "utf8").split("\n")) {
+		if (!line.startsWith('{"t":"link"')) continue;
+		try {
+			const entry = JSON.parse(line) as Entry;
+			if (entry.t === "link") target = entry.path;
+		} catch {
+			// A line cut short links nowhere.
+		}
+	}
+	const resolved = target && existsSync(target) ? linkedBoard(target, seen) : path;
+	links.set(path, resolved);
+	return resolved;
+}
+
 /** The posts `name` has not read yet. Its own posts do not count. */
 export function unreadPosts(board: Board, name: string): Post[] {
-	const read = board.reads[name] ?? 0;
+	const member = board.members.findLast(known => known.name === name);
+	const read = board.reads[name] ?? member?.since ?? 0;
 	return board.posts.filter(post => post.n > read && post.from !== name);
 }
 
@@ -301,12 +424,13 @@ export function usedNames(path: string): Set<string> {
  */
 export function pingPong(posts: readonly Post[], limit: number): [string, string] | undefined {
 	const last = posts.at(-1);
-	if (limit <= 0 || !last || last.to.length !== 1 || last.from === LEAD || last.to[0] === LEAD) return undefined;
+	const coordinator = (name: string): boolean => name === LEAD || name === USER;
+	if (limit <= 0 || !last || last.to.length !== 1 || coordinator(last.from) || coordinator(last.to[0])) return undefined;
 	const pair = [last.from, last.to[0]];
 	let count = 0;
 	for (let i = posts.length - 1; i >= 0 && count < limit; i--) {
 		const { from, to } = posts[i];
-		if (from === LEAD && to.some(name => pair.includes(name))) return undefined;
+		if (coordinator(from) && to.some(name => pair.includes(name))) return undefined;
 		if (!pair.includes(from)) continue;
 		if (to.length !== 1 || !pair.includes(to[0])) return undefined;
 		count++;
@@ -322,6 +446,7 @@ export function waitsFor(board: Board, member: BoardMember, upTo = board.posts.l
 		if (other?.retired !== undefined) continue;
 		const handedOver = board.posts.some(
 			post =>
+				post.n > member.assigned &&
 				post.n <= upTo &&
 				post.from === name &&
 				namesIn(post.text).some(written => written.toLowerCase() === member.name.toLowerCase()),
@@ -342,15 +467,17 @@ export function memberState(
 ): MemberState {
 	if (member.retired !== undefined) return "retired";
 	if (status === "running") return "active";
+	if (waiting) return "waiting";
 	if (member.paused !== undefined) return "paused";
 	if (status === "aborted") return "stopped";
 	if (status !== undefined || posted) return "standing by";
-	return waiting ? "waiting" : "not started";
+	return "not started";
 }
 
 /** Who has written to whom, as a Mermaid flowchart. Every member is a node from the start, so the picture keeps its shape. */
 export function mentionGraph(members: readonly Member[], posts: readonly Post[]): string {
-	const names = [LEAD, ...members.map(member => member.name)];
+	const you = posts.some(post => post.from === USER || post.to.includes(USER));
+	const names = [LEAD, ...(you ? [USER] : []), ...members.map(member => member.name)];
 	const lines = ["flowchart LR", ...names.map((name, i) => `m${i}["${name === LEAD ? "Lead" : name}"]`)];
 	const counts = new Map<string, number>();
 	for (const { from, to } of posts) {

@@ -78,17 +78,21 @@ prompts:
   # Sent to the coordinator, numbered in this order.
   rules:
     fit: >-
-      If the task does not divide into at least two independent pieces (one small change, one hard bug, one tightly
-      coupled refactor), do not open a swarm: say so in one line and do it yourself.
+      Swarm mode is on: this thread has one room, and it stays open from job to job. Decide for every message. A
+      question, a small change or one tightly coupled piece: do it yourself, without a job. Work that divides into at
+      least two independent pieces: open a job with swarm_open.
     role: >-
-      You are the coordinator (`@lead`). Do no technical work yourself: split, brief, unblock, decide, combine. If you
-      need the user, use `ask`; never end your turn with a question.
+      You are the coordinator (`@lead`). While a job runs, do no technical work yourself: split, brief, unblock, decide,
+      combine. If you need the user, use `ask`; never end your turn with a question. @You is the user: a post from @You
+      counts as a message from the user. Answer it on the board and mention @You.
     split: |-
       Split into pieces that never edit the same file or answer the same question. A file many pieces touch (package.json, lockfiles, shared config) has exactly one owner. Use as few members as the work needs. {{memberLimit}} For research, split by question or source; members only read, and the verifier checks each claim against its source. Pick duties from this table and follow its "How many" column:
 
       {{duties}}
     spawn: |-
-      Call `swarm_open` first and wait for its result. Its posts are the whole briefs: do not repeat them. Then make ONE `task` call with the same names and agent types and `wake: "all"`. Its shared context is exactly the text below, and each member's task is only "Do the assignment on the board addressed to @<Name>." A member that needs another member's result before it can start gets that name in "after"; do the same with a duty marked "goes first" for everyone who uses its result. Do not spawn it until a post tells you it can start. The member it waits for starts it by mentioning it; do not route the handover through yourself. Pass `agent` or `role` to `swarm_open` only when the user asked for something else for that member. On each `task` item, `solutionSpace` says in a few words how open that member's own piece is; give each member its own words, never copy an example or use the same phrase for several members. Never pass `model`, `effort` or `isolated` to `task`. After spawning, tell the user who owns what in one short list, say the board opens with {{boardHint}}, and end your turn. Never call `wait` while a swarm is open: posts, mentions and task results wake you on their own; when woken, read the board, act, and end your turn. Shared context:
+      Call `swarm_open` first and wait for its result. Give new work to members already in the room first: list them in
+      swarm_open with their old name and duty, and do not spawn them again. Its posts are the whole briefs: do not
+      repeat them. Then make ONE `task` call with the same names and agent types and `wake: "all"`. Its shared context is exactly the text below, and each member's task is only "Do the assignment on the board addressed to @<Name>." A member that needs another member's result before it can start gets that name in "after"; do the same with a duty marked "goes first" for everyone who uses its result. Do not spawn it until a post tells you it can start. The member it waits for starts it by mentioning it; do not route the handover through yourself. Pass `agent` or `role` to `swarm_open` only when the user asked for something else for that member. On each `task` item, `solutionSpace` says in a few words how open that member's own piece is; give each member its own words, never copy an example or use the same phrase for several members. Never pass `model`, `effort` or `isolated` to `task`. After spawning, tell the user who owns what in one short list, say the board opens with {{boardHint}}, and end your turn. Never call `wait` while a swarm is open: posts, mentions and task results wake you on their own; when woken, read the board, act, and end your turn. Shared context:
 
       <context>
       {{brief}}
@@ -103,9 +107,9 @@ prompts:
       screenshots.
     workspace: "{{workspaceRule}}"
     replace: >-
-      Members that finish sleep at no cost: wake one with a mention instead of adding a new one, and retire it when it
-      has nothing left to do. To move a member to another model, write `agent://<Name>/model`. To replace a stuck member,
-      write `proc://<id>/kill`, call `swarm_close` with `retire`, then `swarm_open` with a new name.
+      Members sleep between jobs at no cost. Retire one only when no later job can need it or when the member limit is
+      reached. To move a member to another model, write `agent://<Name>/model`. To replace a stuck member, write
+      `proc://<id>/kill`, call `swarm_close` with `retire`, then `swarm_open` with a new name.
     finish: "{{finishRule}}"
 
   # The shared context every member gets.
@@ -117,7 +121,8 @@ prompts:
     check you ran, its output), and mention whoever must act with @Name. No thanks, no OK, no progress reports. Scratch
     files go to the temp folder, not the project. When nothing is left to do until someone else posts, end your turn: a
     mention wakes you. Never use sleep or repeated reads to wait for others; use wait only for a command you started
-    yourself. Your final message is one line: `Done, see #<n>`. A mention wakes you again.
+    yourself. Your final message is one line: `Done, see #<n>`. A mention wakes you again. @You is the user; mention
+    @You only to answer a post from @You.
 
   # /swarm <task>
   start: |-
@@ -168,6 +173,13 @@ prompts:
 
   # Sentences the simple settings switch between.
   parts:
+    # /swarm <task> when the session already has the rules.
+    nextTask: |-
+      New job for this room. The swarm rules you have still apply.
+
+      <task>
+      {{task}}
+      </task>
     memberLimit: Keep at most {{maxMembers}} members that are not retired.
     roundLimit: Stop after {{maxInterviewRounds}} form(s).
     workspaceAuto: >-
@@ -184,12 +196,12 @@ prompts:
       To finish, compare the last check with every done condition and the original request, answer every open problem on
       the board without mentioning anyone (or in your final message), and land all copies. Then answer this honestly
       from what the board shows (idle time, collisions, repeated work, needless posts): "{{rating}}" Call `swarm_close`
-      with `finish: true`, `score` and `why`. Give the user the result first and the rating after it. Do not write
-      lessons to a file.
+      with `finish: true`, `score` and `why` to end the job. The room stays open. Give the user the result first and the
+      rating after it. Do not write lessons to a file.
     finishPlain: >-
       To finish, compare the last check with every done condition and the original request, answer every open problem on
       the board without mentioning anyone (or in your final message), and land all copies. Then call `swarm_close` with
-      `finish: true` and give the user the result.
+      `finish: true` to end the job and give the user the result. The room stays open.
 
 # Keys on the board screen. A capital letter is shift plus that letter.
 keys:
@@ -199,6 +211,8 @@ keys:
   last: [G]
   message: [enter]
   expand: [space]
+  write: [w]
+  help: ["?"]
   prev: ["["]
   next: ["]"]
   follow: [f]

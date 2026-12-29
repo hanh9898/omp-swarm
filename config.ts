@@ -4,6 +4,7 @@
 
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { lineOf, syntaxLine } from "./config-edit";
 
 export interface DutyDef {
 	agent: string;
@@ -158,26 +159,41 @@ export function mergeLists(layers: { source: string; text: string | undefined }[
 		return (path === "prompts.rules" ? defaults?.prompts.rules : defaults?.prompts.parts) ?? {};
 	};
 
+	const texts = layers.map(layer => layer.text);
+	/** A warning with the file and line of `path`; the parent key's line when the key is not on one of its own. */
+	const warnAt = (layer: number, path: readonly string[], message: string): void => {
+		const text = texts[layer];
+		const line =
+			text === undefined
+				? undefined
+				: (lineOf(text, path) ?? (path.length > 1 ? lineOf(text, path.slice(0, -1)) : undefined));
+		const source = layers[layer]?.source ?? "swarm.yml";
+		const where = line === undefined ? `swarm.yml (${source})` : `swarm.yml (${source}), line ${line}`;
+		warnings.push(`${where}: ${message}`);
+	};
+
 	layers.forEach(({ source, text }, layer) => {
 		if (text === undefined) return;
-		const warn = (message: string): void => void warnings.push(`swarm.yml (${source}): ${message}`);
+		const warn = (path: readonly string[], message: string): void => warnAt(layer, path, message);
 		let parsed: unknown;
 		try {
 			parsed = Bun.YAML.parse(text);
 		} catch (error) {
-			warn(`not valid YAML, file ignored: ${error instanceof Error ? error.message : String(error)}`);
+			warnings.push(
+				`swarm.yml (${source}), near line ${syntaxLine(text)}: not valid YAML, file ignored: ${error instanceof Error ? error.message : String(error)}`,
+			);
 			return;
 		}
 		if (parsed === null || parsed === undefined) return;
 		if (!isMap(parsed)) {
-			warn("must be a map, file ignored");
+			warn([], "must be a map, file ignored");
 			return;
 		}
 
 		/** Runs `each` for the entries of a map value; an empty section changes nothing. */
 		const entries = (path: string, value: unknown, target: object, each: (key: string, value: unknown) => void) => {
 			if (value === null) return;
-			if (!isMap(value)) warn(`${path} must be a map`);
+			if (!isMap(value)) warn(path.split("."), `${path} must be a map`);
 			else for (const [key, item] of Object.entries(value)) each(key, item);
 		};
 		/** One value per key. With `closed`, only keys the defaults have. */
@@ -190,14 +206,15 @@ export function mergeLists(layers: { source: string; text: string | undefined }[
 			layers?: Record<string, number>,
 		) =>
 			entries(path, value, target, (key, item) => {
-				if (closed && layer > 0 && !(key in known(path))) warn(`${path}.${key} is not known`);
+				const keyPath = [...path.split("."), key];
+				if (closed && layer > 0 && !(key in known(path))) warn(keyPath, `${path}.${key} is not known`);
 				else if (item === null) {
 					delete target[key];
 					if (layers) delete layers[key];
 				} else if (check.ok(item)) {
 					target[key] = item as T;
 					if (layers) layers[key] = layer;
-				} else warn(`${path}.${key} must be ${check.want}`);
+				} else warn(keyPath, `${path}.${key} must be ${check.want}`);
 			});
 		for (const [section, value] of Object.entries(parsed)) {
 			if (section === "helpers" || section === "checks") flat(section, value, lists[section], TEXT, false);
@@ -209,33 +226,36 @@ export function mergeLists(layers: { source: string; text: string | undefined }[
 						return;
 					}
 					if (!isMap(duty)) {
-						warn(`duties.${id} must be a map`);
+						warn(["duties", id], `duties.${id} must be a map`);
 						return;
 					}
 					const next: YamlMap = { ...lists.duties[id] };
 					for (const [field, item] of Object.entries(duty)) {
 						const check = DUTY_FIELDS[field];
-						if (!check) warn(`duties.${id}.${field} is not known`);
+						if (!check) warn(["duties", id, field], `duties.${id}.${field} is not known`);
 						else if (item === null && field !== "agent") delete next[field];
-						else if (!check.ok(item)) warn(`duties.${id}.${field} must be ${check.want}`);
+						else if (!check.ok(item)) warn(["duties", id, field], `duties.${id}.${field} must be ${check.want}`);
 						else next[field] = field === "role" ? bareRole(item as string) : item;
 					}
 					if (next.agent !== undefined) lists.duties[id] = { use: "", ...next } as DutyDef;
-					else if (!("agent" in duty)) warn(`duties.${id}.agent must be ${TEXT.want}`);
+					else if (!("agent" in duty)) warn(["duties", id, "agent"], `duties.${id}.agent must be ${TEXT.want}`);
 				});
 			} else if (section === "prompts") {
 				entries(section, value, {}, (name, item) => {
 					if (name === "rules" || name === "parts") flat(`prompts.${name}`, item, lists.prompts[name], TEXT, true);
-					else if (!PROMPT_TEXTS.includes(name as (typeof PROMPT_TEXTS)[number])) warn(`prompts.${name} is not known`);
-					else if (item !== null && !TEXT.ok(item)) warn(`prompts.${name} must be ${TEXT.want}`);
+					else if (!PROMPT_TEXTS.includes(name as (typeof PROMPT_TEXTS)[number]))
+						warn(["prompts", name], `prompts.${name} is not known`);
+					else if (item !== null && !TEXT.ok(item)) warn(["prompts", name], `prompts.${name} must be ${TEXT.want}`);
 					else lists.prompts[name as (typeof PROMPT_TEXTS)[number]] = (item ?? "") as string;
 				});
-			} else warn(`${section} is not known`);
+			} else warn([section], `${section} is not known`);
 		}
 		if (layer === 0) defaults = structuredClone(lists);
 	});
 
-	lists.keys = resolveKeys(lists.keys, keyLayers, message => warnings.push(`swarm.yml: ${message}`));
+	lists.keys = resolveKeys(lists.keys, keyLayers, (action, message) =>
+		warnAt(keyLayers[action] ?? 0, ["keys", action], message),
+	);
 	return { lists, warnings };
 }
 
@@ -246,7 +266,7 @@ export function mergeLists(layers: { source: string; text: string | undefined }[
 function resolveKeys(
 	keys: Record<string, string[]>,
 	layers: Record<string, number>,
-	warn: (message: string) => void,
+	warn: (action: string, message: string) => void,
 ): Record<string, string[]> {
 	const holder = new Map<string, string>([["escape", "back"]]);
 	const out: Record<string, string[]> = {};
@@ -264,7 +284,7 @@ function resolveKeys(
 			if (held !== undefined && held !== action) {
 				// A default key the user took over is dropped without a warning.
 				if (layer > 0 || (layers[held] ?? 0) === 0) {
-					warn(`keys.${action}: ${raw} is already used by keys.${held}`);
+					warn(action, `keys.${action}: ${raw} is already used by keys.${held}`);
 				}
 			} else {
 				holder.set(key, action);
@@ -413,8 +433,9 @@ export function rulesText(config: Config, host: HostFacts, vars = promptVars(con
 	return [...numbered, ...(extra ? [extra] : [])].join("\n\n");
 }
 
-export function swarmPrompt(task: string, config: Config, host: HostFacts): string {
+export function swarmPrompt(task: string, config: Config, host: HostFacts, ruled = false): string {
 	const vars = promptVars(config, host);
+	if (ruled) return fill(config.lists.prompts.parts.nextTask ?? "", { ...vars, task }, config.warnings);
 	return fill(config.lists.prompts.start, { ...vars, rules: rulesText(config, host, vars), task }, config.warnings);
 }
 

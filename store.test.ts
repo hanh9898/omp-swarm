@@ -1,4 +1,5 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -146,13 +147,158 @@ describe("waitsFor", () => {
 });
 
 describe("memberState", () => {
-	const m = { ...member("Release"), openedAt: 1 };
+	const m = { ...member("Release"), openedAt: 1, since: 0, assigned: 0 };
 
 	test("a member that waits for someone is waiting, not not started", () => {
 		expect(store.memberState(m, undefined, false, true)).toBe("waiting");
 		expect(store.memberState(m, undefined, false)).toBe("not started");
-		expect(store.memberState(m, "idle", false, true)).toBe("standing by");
-		expect(store.memberState(m, undefined, true, true)).toBe("standing by");
+		expect(store.memberState(m, "idle", false, true)).toBe("waiting");
+		expect(store.memberState(m, undefined, true, true)).toBe("waiting");
+	});
+});
+
+describe("room and jobs", () => {
+	const at = (n: number) => ({ t: "post" as const, ts: n, uid: `p${n}`, from: "A", text: `post ${n}` });
+
+	test("a room carries on from one job to the next", () => {
+		const board = store.fold(
+			lines(
+				open("First"),
+				{ t: "member", ts: 1, ...member("A") },
+				at(1),
+				{ t: "job", ts: 2, title: "Second", task: "next" },
+				at(2),
+				{ t: "done", ts: 3, score: 8, why: "good" },
+			),
+		)!;
+		expect(board.jobs).toHaveLength(2);
+		expect(board.jobs[0]).toMatchObject({ title: "First", from: 0, done: { at: 1 } });
+		expect(board.jobs[0].done?.score).toBeUndefined();
+		expect(board.jobs[1]).toMatchObject({ title: "Second", task: "next", from: 1, done: { at: 2, score: 8, why: "good" } });
+		expect(board.title).toBe("Second");
+		expect(board.task).toBe("next");
+		expect(store.activeJob(board)).toBeUndefined();
+	});
+
+	test("an open with no task starts no job", () => {
+		const board = store.fold(lines({ t: "open", ts: 1, title: "Room", task: "" }))!;
+		expect(board.jobs).toEqual([]);
+		expect(store.activeJob(board)).toBeUndefined();
+	});
+
+	test("room off and on turns the mode off and back on", () => {
+		const off = store.fold(lines(open(), { t: "room", ts: 2, on: false }))!;
+		expect(off.closed?.ts).toBe(2);
+		const on = store.fold(lines(open(), { t: "room", ts: 2, on: false }, { t: "room", ts: 3, on: true }))!;
+		expect(on.closed).toBeUndefined();
+	});
+
+	test("a room closed by v0.1.3 opens again, and its job stays done", () => {
+		const board = store.fold(
+			lines(open(), at(1), { t: "close", ts: 2, score: 7, why: "ok" }, { t: "room", ts: 3, on: true }),
+		)!;
+		expect(board.closed).toBeUndefined();
+		expect(board.jobs[0].done).toMatchObject({ at: 1, score: 7, why: "ok" });
+		expect(store.activeJob(board)).toBeUndefined();
+	});
+
+	test("giving the same name new work replaces the assignment and keeps since and paused", () => {
+		const board = store.fold(
+			lines(
+				open(),
+				{ t: "member", ts: 1, ...member("A", { owns: "old files" }) },
+				{ t: "state", ts: 2, name: "A", paused: "rate limited" },
+				at(1),
+				{ t: "member", ts: 3, ...member("A", { owns: "new files" }) },
+			),
+		)!;
+		expect(board.members).toHaveLength(1);
+		expect(board.members[0]).toMatchObject({ owns: "new files", since: 0, assigned: 1, paused: "rate limited" });
+	});
+
+	test("a handover from the previous job does not unlock the next one", () => {
+		const board = store.fold(
+			lines(
+				open(),
+				{ t: "member", ts: 1, ...member("Checker") },
+				{ t: "member", ts: 1, ...member("Release", { after: ["Checker"] }) },
+				post("Checker", "@Release go"),
+				{ t: "job", ts: 2, title: "Second", task: "next" },
+				{ t: "member", ts: 3, ...member("Release", { after: ["Checker"] }) },
+			),
+		)!;
+		const release = board.members.find(known => known.name === "Release")!;
+		expect(release.assigned).toBe(1);
+		expect(store.waitsFor(board, release)).toEqual(["Checker"]);
+	});
+
+	test("a member that joins after a job has no unread posts from before it", () => {
+		const board = store.fold(
+			lines(
+				open(),
+				{ t: "member", ts: 1, ...member("A") },
+				at(1),
+				at(2),
+				{ t: "job", ts: 3, title: "Second", task: "next" },
+				{ t: "member", ts: 4, ...member("B") },
+				at(3),
+			),
+		)!;
+		const b = board.members.find(known => known.name === "B")!;
+		expect(b.since).toBe(2);
+		expect(store.unreadPosts(board, "B").map(({ n }) => n)).toEqual([3]);
+	});
+
+	test("@You reaches the user, and @all leaves the user out", () => {
+		const members = [member("Parser")];
+		expect(store.mentions("@You and @you and @user", members).to).toEqual([store.USER]);
+		expect(store.mentions("@all", members).to).not.toContain(store.USER);
+	});
+
+	test("a member or group already named User or You keeps the mention on old boards", () => {
+		expect(store.mentions("@User go", [member("User")]).to).toEqual(["User"]);
+		expect(store.mentions("@You go", [member("You")]).to).toEqual(["You"]);
+		expect(store.mentions("@User go", [member("A", { group: "User" })]).to).toEqual(["A"]);
+		expect(store.mentions("@User go", [member("Parser")]).to).toEqual([store.USER]);
+	});
+
+	test("the mention graph has a You node only when the user is on it", () => {
+		const members = [member("Parser")];
+		const quiet = store.mentionGraph(members, store.fold(lines(open(), post("Parser", "hi")))!.posts);
+		expect(quiet).not.toContain('["You"]');
+		const loud = store.mentionGraph(members, store.fold(lines(open(), post("Parser", "@You hi")))!.posts);
+		expect(loud).toContain('["You"]');
+		expect(loud).toContain("-->|1|");
+	});
+
+	test("the user counts as the coordinator for ping-pong", () => {
+		const members: Entry[] = [
+			{ t: "member", ts: 1, ...member("A") },
+			{ t: "member", ts: 1, ...member("B") },
+		];
+		const posts = store.fold(
+			lines(open(), ...members, post("A", "@B one"), post("B", "@A two"), post("A", "@B three")),
+		)!.posts;
+		expect(store.pingPong(posts, 3)).toEqual(["A", "B"]);
+		// A post from the user to one of the pair starts the count again, as one from the lead does.
+		const answered = store.fold(
+			lines(
+				open(),
+				...members,
+				post("A", "@B one"),
+				post("B", "@A two"),
+				post(store.USER, "@A stop"),
+				post("A", "@B three"),
+				post("B", "@A four"),
+				post("A", "@B five"),
+			),
+		)!.posts;
+		expect(store.pingPong(answered, 4)).toBeUndefined();
+		// A post from the user never counts as the pair talking to each other.
+		const fromUser = store.fold(
+			lines(open(), ...members, post("A", "@B one"), post("B", "@A two"), post(store.USER, "@A three")),
+		)!.posts;
+		expect(store.pingPong(fromUser, 3)).toBeUndefined();
 	});
 });
 
@@ -264,6 +410,66 @@ describe("loadConfig", () => {
 		const dir = setup("", "duties: [unclosed");
 		expect((await loadConfig(dir, dir, {})).warnings).toHaveLength(1);
 		expect((await loadConfig(dir, dir, {}, false)).warnings).toEqual([]);
+	});
+});
+
+describe("linked boards", () => {
+	test("a link follows to the room, through several links, and stops on a missing target or a loop", () => {
+		const dir = freshDir();
+		const old = join(dir, "old.jsonl");
+		const middle = join(dir, "middle.jsonl");
+		const latest = join(dir, "latest.jsonl");
+		store.append(old, { t: "open", ts: 1, title: "Room", task: "" });
+		store.append(middle, { t: "link", ts: 2, path: old });
+		store.append(latest, { t: "link", ts: 3, path: middle });
+		expect(store.linkedBoard(latest)).toBe(old);
+		expect(store.load(store.linkedBoard(latest))?.title).toBe("Room");
+		// A missing target leaves the file where it is.
+		const gone = join(dir, "gone.jsonl");
+		const missing = join(dir, "missing.jsonl");
+		store.append(missing, { t: "link", ts: 4, path: gone });
+		expect(store.linkedBoard(missing)).toBe(missing);
+		// A loop stops instead of recursing forever.
+		store.append(middle, { t: "link", ts: 5, path: latest });
+		store.forgetLink();
+		expect(store.linkedBoard(latest)).toBe(latest);
+	});
+
+	test("a link is read once, and looked at again after a carry-over, a session change or a deleted target", () => {
+		const dir = freshDir();
+		const target = join(dir, "target.jsonl");
+		const link = join(dir, "link.jsonl");
+		const plain = join(dir, "plain.jsonl");
+		store.append(target, { t: "open", ts: 1, title: "Room", task: "" });
+		store.append(link, { t: "link", ts: 2, path: target });
+		store.append(plain, { t: "open", ts: 3, title: "Room", task: "" });
+		store.forgetLink();
+		const spy = spyOn(fs, "readFileSync");
+		const reads = (path: string) => spy.mock.calls.filter(call => String(call[0]) === path).length;
+		for (let i = 0; i < 50; i++) {
+			expect(store.linkedBoard(link)).toBe(target);
+			expect(store.linkedBoard(plain)).toBe(plain);
+		}
+		expect(reads(link)).toBe(1);
+		expect(reads(plain)).toBe(1);
+		// A link written by a carry-over is seen as soon as its path is forgotten.
+		const fresh = join(dir, "fresh.jsonl");
+		store.append(fresh, { t: "open", ts: 4, title: "Room", task: "" });
+		expect(store.linkedBoard(fresh)).toBe(fresh);
+		store.append(fresh, { t: "link", ts: 5, path: target });
+		store.forgetLink(fresh);
+		expect(store.linkedBoard(fresh)).toBe(target);
+		expect(reads(fresh)).toBe(2);
+		// A session change forgets every path.
+		store.forgetLink();
+		expect(store.linkedBoard(link)).toBe(target);
+		expect(reads(link)).toBe(2);
+		// A deleted target falls back to the session's own board and stays there.
+		rmSync(target);
+		expect(store.linkedBoard(link)).toBe(link);
+		expect(store.linkedBoard(link)).toBe(link);
+		expect(reads(link)).toBe(3);
+		spy.mockRestore();
 	});
 });
 

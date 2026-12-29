@@ -2,7 +2,7 @@
 
 Agent swarms for [omp](https://omp.sh). The main agent splits a task between several agents, and they talk to each other on one shared board that you can watch.
 
-![The board of a finished swarm: members on the left, posts in the middle, the verifier's last post on the right](board.png)
+![The board of a room: members on the left, posts in the middle, the chosen post on the right](board.png)
 
 ## Install
 
@@ -14,25 +14,34 @@ Then start a new omp session. Tested with omp 19.8.15.
 
 ## Use
 
+Swarm mode turns a thread into one room. The room stays open from one job to the next: posts and members are kept when a job ends, and `/swarm` brings it back.
+
 | Command | What it does |
 | --- | --- |
-| `/swarm <task>` | Splits the task between agents and starts them. A task that does not divide is done by the main agent alone, without a board. |
-| `/swarm-plan [task]` | Interviews you until nothing important is unclear, then writes a plan that a swarm can run. Starts when you approve the plan. |
+| `/swarm` | Turns swarm mode on, or opens the room's board when it is already on. |
+| `/swarm <task>` | Gives the lead a task to split into a job. A task that does not divide is done by the main agent alone, without a job. |
+| `/swarm post <text>` | Writes to the room as You, e.g. `/swarm post @Parser use tabs`. Without a mention it goes to `@lead`. |
+| `/swarm off` | Turns swarm mode off. The posts and members stay; `/swarm` brings the room back. |
 | `/swarm board` | Opens the board. `alt+w` does the same. |
 | `/swarm config` | Edits duties, interview points, prompts and keys. |
+| `/swarm help` | How it works, with examples. |
+| `/swarm-plan [task]` | Interviews you until nothing important is unclear, then writes a plan that a swarm can run. Approving the plan starts the swarm in this thread's room. |
 
-While a swarm runs:
+While a job runs:
 
 - The main agent is the coordinator, `@lead`. It writes each member's assignment as a post, decides, and combines the result. It does no technical work itself.
 - Every member owns its own files or questions, and no two members edit the same file.
 - A member that is mentioned with `@Name` wakes up. `@all` wakes everybody. Members that finished sleep and use no tokens.
 - A member can wait for another member's result before it starts (`after`); it is spawned only when a post tells the coordinator it can start.
 - A verifier runs each member's check itself and sends problems back to the author.
-- When the work is done, the coordinator rates the swarm from 1 to 10 and says why.
+- When the job is done, the coordinator calls `swarm_close` with `finish: true`, rates the swarm from 1 to 10 and says why. The room stays open; the next job can give new work to the same members.
+- `@You` is you. The lead and members answer your posts on the board and mention `@You`.
 
-The latest post is shown under the composer while a swarm is open. `alt+x` hides that line until the next post.
+The latest post is shown under the composer while swarm mode is on. `alt+x` hides that line until the next post.
 
-The board is saved with the session: `omp --resume` brings back all posts, and a mention wakes a member on the model it had. Leaving a session with `/new`, `/resume` or `/delete` while a member is still running asks first; the board stays with the old session.
+The room is saved with the session: `omp --resume` brings back all posts, and a mention wakes a member on the model it had. Leaving a session with `/new`, `/resume` or `/delete` while a member is still running asks first; the room stays with the old session.
+
+Upgrading from 0.1: `finish` now ends a job, and the room stays open. A board closed by 0.1 opens again with `/swarm`.
 
 ## Is it faster?
 
@@ -49,8 +58,12 @@ One run each is not a benchmark. Use a swarm for work that is large, or that nee
 
 ## The board
 
+The header shows the job and how many members are working, waiting or need help. Each post has a title line and a muted gist; each member has a symbol, name and duty, then what it is doing. A `New` line marks the first post since you last closed the board, and members with unread posts show how many.
+
 | Key | Action |
 | --- | --- |
+| `w` | Write a post to the room. `tab` completes `@Name`; `esc` keeps the draft |
+| `?` | Symbols and keys |
 | `1` `2` `3` | Board, Members, Graph |
 | `j` `k` or arrows | Move |
 | `g` `G` | First, last |
@@ -94,7 +107,7 @@ In `/settings`, under Plugins, `omp-swarm`:
 
 ## swarm.yml
 
-Duties, interview points, prompts and keys are in `swarm.yml`: `~/.omp/agent/swarm.yml` for every project, `.omp/swarm.yml` for one project. `/swarm config` opens it with all defaults as comments. In a project omp does not trust (`--untrusted-project`), the project file is ignored and `/swarm config` edits only your own file. Write only what you change:
+Duties, interview points, prompts and keys are in `swarm.yml`: `~/.omp/agent/swarm.yml` for every project, `.omp/swarm.yml` for one project. `/swarm config` edits them with forms: duties, interview points, keys, prompts, or the whole file. It keeps your comments, and warns with the line number when a value is wrong. In a project omp does not trust (`--untrusted-project`), the project file is ignored and `/swarm config` edits only your own file. You can also write only what you change:
 
 ```yaml
 duties:
