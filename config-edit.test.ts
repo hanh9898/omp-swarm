@@ -36,7 +36,9 @@ describe("keyId", () => {
 	});
 
 	test("knows a name no key has", () => {
-		for (const raw of ["ew", "ctrl+", "ctrl", "hyper+x", "f0", "f36", " ", ""]) expect(keyId(raw)).toBeUndefined();
+		for (const raw of ["ew", "ctrl+", "ctrl", "hyper+x", "f0", "f36", " ", "", "constructor", "__proto__"]) {
+			expect(keyId(raw)).toBeUndefined();
+		}
 	});
 });
 

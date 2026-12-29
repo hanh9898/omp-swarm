@@ -259,24 +259,22 @@ export function mergeLists(layers: { source: string; text: string | undefined }[
 	return { lists, warnings };
 }
 
-const NAMED_KEYS: Record<string, string> = {
-	...Object.fromEntries(
-		"escape enter tab space backspace delete insert clear home end up down left right"
-			.split(" ")
-			.map(name => [name, name]),
-	),
-	esc: "escape",
-	return: "enter",
-	pageup: "pageUp",
-	pagedown: "pageDown",
-};
+const NAMED_KEYS = new Map<string, string>([
+	..."escape enter tab space backspace delete insert clear home end up down left right"
+		.split(" ")
+		.map((name): [string, string] => [name, name]),
+	["esc", "escape"],
+	["return", "enter"],
+	["pageup", "pageUp"],
+	["pagedown", "pageDown"],
+]);
 
 /** The id omp reports for a key written in swarm.yml, such as `shift+g` for `G`; undefined when no key has that name. */
 export function keyId(raw: string): string | undefined {
 	const [, prefix, base] = /^((?:(?:ctrl|alt|shift|super)\+)*)(.+)$/iu.exec(raw) ?? [];
 	if (base === undefined) return undefined;
 	const lower = base.toLowerCase();
-	const named = NAMED_KEYS[lower] ?? (/^f([1-9]|[12]\d|3[0-5])$/.test(lower) ? lower : undefined);
+	const named = NAMED_KEYS.get(lower) ?? (/^f([1-9]|[12]\d|3[0-5])$/.test(lower) ? lower : undefined);
 	if (!named && !/^[^\s\p{C}]$/u.test(base)) return undefined;
 	const held = new Set(prefix.toLowerCase().split("+"));
 	if (/^[A-Z]$/.test(base)) held.add("shift");
