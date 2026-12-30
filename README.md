@@ -34,7 +34,7 @@ While a job runs:
 - A member that is mentioned with `@Name` wakes up. `@all` wakes everybody. Members that finished sleep and use no tokens.
 - A member can wait for another member's result before it starts (`after`); it is spawned only when a post tells the coordinator it can start.
 - A verifier runs each member's check itself and sends problems back to the author.
-- When the job is done, the coordinator calls `swarm_close` with `finish: true`, rates the swarm from 1 to 10 and says why. The room stays open; the next job can give new work to the same members.
+- When the job is done, the coordinator calls `swarm_close` with `finish: true`, looks back briefly at how it went, and may pass one lesson worth keeping. The room stays open; the next job can give new work to the same members. If there is a lesson, you choose whether to keep it for every project, for this project, or not at all.
 - `@You` is you. The lead and members answer your posts on the board and mention `@You`.
 
 The latest post is shown under the composer while swarm mode is on. `alt+x` hides that line until the next post.
@@ -94,7 +94,7 @@ In `/settings`, under Plugins, `omp-swarm`:
 | `statusLine` | `true` | Show the latest post under the composer. |
 | `maxMembers` | `8` | Most members at a time, never above omp's `task.maxConcurrency`. `0`: only omp's limit. |
 | `workspace` | `auto` | `auto`: one folder, separate copies when members would collide. `shared`: always one folder. `own`: a copy for every member that edits files. |
-| `retro` | `true` | Rate the swarm when it finishes. |
+| `retro` | `true` | Look back at how the job went when it finishes, and offer to keep one lesson. |
 | `pingPongLimit` | `6` | After this many posts in a row between two members, the coordinator decides. `0`: off. |
 | `quietMinutes` | `3` | Remind the coordinator after this many quiet minutes. `0`: off. |
 | `postMaxChars` | `4000` | Longest post. |
@@ -104,8 +104,6 @@ In `/settings`, under Plugins, `omp-swarm`:
 | `maxInterviewRounds` | `0` | Most interview forms. `0`: until every point is clear. |
 | `questionsPerForm` | `5` | Most questions in one form. |
 | `maxExtraQuestions` | `12` | Most points of its own the model may add to the interview. |
-| `ratingTarget` | `10` | A planned split rated below this is revised before you see it. |
-| `ratingFixes` | `1` | Most revisions of the split. `0`: rate only. |
 
 ## swarm.yml
 
@@ -132,6 +130,8 @@ keys:
 ```
 
 `role` is a name from `modelRoles` in your omp config, so models are set in one place. A duty without a role runs on the model of its agent type. An empty section changes nothing; `null` removes an entry.
+
+When you keep a lesson after a job, it goes into `lessons` in `~/.omp/agent/swarm.yml` or `.omp/swarm.yml`. Both lists add up, and every kept lesson is given to the lead and to `/swarm-plan` in later jobs. To remove one, edit `swarm.yml` and delete its line under `lessons`. Saving a lesson creates a small lock file, `swarm.yml.lock`, next to the config file (`~/.omp/agent/swarm.yml.lock` for your own, `.omp/swarm.yml.lock` for a project); if you commit `.omp/swarm.yml`, add `.omp/swarm.yml.lock` to `.gitignore`.
 
 omp keeps a subagent from thinking harder than the main agent. If `slow` is set to `xhigh` and you work at `high`, the verifier runs at `high`. Turn off `task.capEffortAtParent` in omp to change that.
 

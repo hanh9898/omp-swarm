@@ -194,13 +194,13 @@ describe("room and jobs", () => {
 				at(1),
 				{ t: "job", ts: 2, title: "Second", task: "next" },
 				at(2),
-				{ t: "done", ts: 3, score: 8, why: "good" },
+				{ t: "done", ts: 3, review: "good" },
 			),
 		)!;
 		expect(board.jobs).toHaveLength(2);
 		expect(board.jobs[0]).toMatchObject({ title: "First", from: 0, done: { at: 1 } });
-		expect(board.jobs[0].done?.score).toBeUndefined();
-		expect(board.jobs[1]).toMatchObject({ title: "Second", task: "next", from: 1, done: { at: 2, score: 8, why: "good" } });
+		expect(board.jobs[0].done?.review).toBeUndefined();
+		expect(board.jobs[1]).toMatchObject({ title: "Second", task: "next", from: 1, done: { at: 2, review: "good" } });
 		expect(board.title).toBe("Second");
 		expect(board.task).toBe("next");
 		expect(store.activeJob(board)).toBeUndefined();
@@ -217,15 +217,6 @@ describe("room and jobs", () => {
 		expect(off.closed?.ts).toBe(2);
 		const on = store.fold(lines(open(), { t: "room", ts: 2, on: false }, { t: "room", ts: 3, on: true }))!;
 		expect(on.closed).toBeUndefined();
-	});
-
-	test("a room closed by v0.1.3 opens again, and its job stays done", () => {
-		const board = store.fold(
-			lines(open(), at(1), { t: "close", ts: 2, score: 7, why: "ok" }, { t: "room", ts: 3, on: true }),
-		)!;
-		expect(board.closed).toBeUndefined();
-		expect(board.jobs[0].done).toMatchObject({ at: 1, score: 7, why: "ok" });
-		expect(store.activeJob(board)).toBeUndefined();
 	});
 
 	test("giving the same name new work replaces the assignment and keeps since and paused", () => {

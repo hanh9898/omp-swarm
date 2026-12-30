@@ -79,15 +79,9 @@ const said = (text: string): string => {
 	const line = gist(text);
 	return line.replace(/^(?:@[\w-]+[\s,:]*)+/, "") || line;
 };
-/** `✓ Export · 8/10 · 35m`, for a job that is done. */
+/** `✓ Export · 35m`, for a job that is done. */
 const verdict = ({ title, openedAt, done }: Job): string =>
-	[
-		`✓ ${title}`,
-		done?.score !== undefined && `${done.score}/10`,
-		done && duration(done.ts - openedAt),
-	]
-		.filter(Boolean)
-		.join(" · ");
+	[`✓ ${title}`, done && duration(done.ts - openedAt)].filter(Boolean).join(" · ");
 
 // ─── Data ───────────────────────────────────────────────────────────────────
 
@@ -300,7 +294,7 @@ const SYMBOLS: readonly [look: { glyph: string; style: string }, means: string][
 	[LOOK.stopped, "Stopped"],
 	[LOOK.retired, "Retired"],
 	[{ glyph: LEAD_GLYPH, style: "accent" }, "The lead, who splits the work"],
-	[{ glyph: "✓", style: "success" }, "A finished job, with its score and how long it took"],
+	[{ glyph: "✓", style: "success" }, "A finished job and how long it took"],
 ];
 
 const graphemes = new Intl.Segmenter();
@@ -1083,7 +1077,7 @@ function screen(
 									{ t: receivers(known.to), s: forUser ? "warning" : "muted" },
 								]
 							: [{ t: verdict(job as Job), s: "success strong" }];
-						const second = known ? said(known.text) : gist(job?.done?.why ?? "");
+						const second = known ? said(known.text) : gist(job?.done?.review ?? "");
 						return [
 							() => jobStarts().has(id) && <rule label={[{ t: jobStarts().get(id) ?? "", s: "strong" }]} />,
 							() => firstNew() === id && <rule label={[{ t: "New", s: "accent" }]} />,
@@ -1431,8 +1425,11 @@ function screen(
 
 /** What a finished job was, with all of its verdict. */
 function jobText({ task, done }: Job): string {
-	const score = done?.score === undefined ? [] : [`**Score** ${done.score}/10`];
-	return [`**Asked for** ${task}`, ...score, ...(done?.why ? [done.why] : [])].join("\n\n");
+	return [
+		`**Asked for** ${task}`,
+		...(done?.review ? [done.review] : []),
+		...(done?.lesson ? [`**For next time** ${done.lesson}`] : []),
+	].join("\n\n");
 }
 
 const EMPTY: Board = { title: "", task: "", openedAt: 0, members: [], posts: [], reads: {}, jobs: [] };

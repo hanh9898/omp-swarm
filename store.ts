@@ -52,11 +52,10 @@ export type Entry =
 	| { t: "read"; ts: number; name: string; n: number }
 	/** `paused` holds the provider's error; without it the member runs again. */
 	| { t: "state"; ts: number; name: string; paused?: string }
-	| { t: "close"; ts: number; score?: number; why?: string }
 	/** Turns the room's mode on or off. */
 	| { t: "room"; ts: number; on: boolean }
 	| { t: "job"; ts: number; title: string; task: string }
-	| { t: "done"; ts: number; score?: number; why?: string }
+	| { t: "done"; ts: number; review?: string; lesson?: string }
 	/** The room lives in another board file; {@link linkedBoard} follows it. */
 	| { t: "link"; ts: number; path: string }
 	/** A session that linked to this room, for finding its agents after a resume. */
@@ -92,7 +91,7 @@ export interface Job {
 	openedAt: number;
 	/** Post count when the job started. */
 	from: number;
-	done?: { ts: number; at: number; score?: number; why?: string };
+	done?: { ts: number; at: number; review?: string; lesson?: string };
 }
 
 export interface Board {
@@ -103,7 +102,7 @@ export interface Board {
 	posts: Post[];
 	reads: Record<string, number>;
 	/** The room's mode is off while this is set. */
-	closed?: { ts: number; score?: number; why?: string };
+	closed?: { ts: number };
 	jobs: Job[];
 }
 
@@ -399,12 +398,6 @@ export class BoardFold {
 				board.reads[entry.name] = Math.max(entry.n, previous);
 				break;
 			}
-			case "close": {
-				board.closed = { ts: entry.ts, score: entry.score, why: entry.why };
-				const current = activeJob(board);
-				if (current) current.done = { ts: entry.ts, at: board.posts.length, score: entry.score, why: entry.why };
-				break;
-			}
 			case "room":
 				if (entry.on) delete board.closed;
 				else board.closed = { ts: entry.ts };
@@ -419,7 +412,7 @@ export class BoardFold {
 			}
 			case "done": {
 				const current = activeJob(board);
-				if (current) current.done = { ts: entry.ts, at: board.posts.length, score: entry.score, why: entry.why };
+				if (current) current.done = { ts: entry.ts, at: board.posts.length, review: entry.review, lesson: entry.lesson };
 				break;
 			}
 		}

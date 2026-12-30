@@ -2,7 +2,7 @@
 # your changes go into swarm.yml (/swarm config opens it): the one in
 # ~/.omp/agent for every project, the one in .omp for a single project.
 # Write or uncomment only what you change, with the names of the maps it is in:
-#   - a map is merged key by key, a text or a list replaces the whole value;
+#   - a map is merged key by key, a text or a list replaces the whole value (lessons add up);
 #   - null removes an entry.
 #   - an empty section changes nothing.
 # {{name}} is filled in when a prompt is sent.
@@ -69,64 +69,45 @@ checks:
   failure: Is it stated what should happen when something goes wrong or input is bad?
   priority: Is it stated what wins when quality, speed and scope conflict?
 
-prompts:
-  rating: >-
-    Rate our swarm on a scale of 1 to 10, 10 being the best/fastest startup in the world and 0 being the most
-    bureaucratic big tech co with tens of thousands of employees that can't do anything right. If it's not a 10, why is
-    it not a 10 and what can we do about it?
+# Rules the user kept from earlier jobs, one text each. The lists of both swarm.yml files add up.
+lessons: []
 
+prompts:
   # Sent to the coordinator, numbered in this order.
   rules:
     fit: >-
-      Swarm mode is on: this thread has one room, and it stays open from job to job. Decide for every message. A
-      question, a small change or one tightly coupled piece: do it yourself, without a job. Work that divides into at
-      least two independent pieces: open a job with swarm_open.
+      Swarm mode is on: this thread has one room, and it stays open from job to job. Open a job when a message divides
+      into independent pieces, however small if the user asked for a swarm. Do anything else yourself.
     role: >-
-      You are the coordinator (`@lead`). While a job runs, do no technical work yourself: split, brief, unblock, decide,
-      combine. If you need the user, use `ask`; never end your turn with a question. @You is the user: a post from @You
-      counts as a message from the user. Answer it on the board and mention @You.
+      You are the coordinator, @lead. Leave the work to members; split it, unblock them, decide, and answer for the result.
+      @You is the user: answer their posts on the board, and use `ask` for what only they can decide.
     split: |-
-      Split into pieces that never edit the same file or answer the same question. A file many pieces touch (package.json, lockfiles, shared config) has exactly one owner. Use as few members as the work needs. {{memberLimit}} For research, split by question or source; members only read, and the verifier checks each claim against its source. Pick duties from this table and follow its "How many" column:
+      Give every piece one owner, so that no two members edit the same file or answer the same question. Settle what they share before they start, and put the whole requirement in the first brief. Use as few members as the work needs. {{memberLimit}} Duties to pick from:
 
       {{duties}}
-    spawn: |-
-      Call `swarm_open` first and wait for its result. Give new work to members already in the room first: list them in
-      swarm_open with their old name and duty, and do not spawn them again. Its posts are the whole briefs: do not
-      repeat them. Then make ONE `task` call with the same names and agent types and `wake: "all"`. Its shared context is exactly the text below, and each member's task is only "Do the assignment on the board addressed to @<Name>." A member that needs another member's result before it can start gets that name in "after"; do the same with a duty marked "goes first" for everyone who uses its result. Do not spawn it until a post tells you it can start. The member it waits for starts it by mentioning it; do not route the handover through yourself. Pass `agent` or `role` to `swarm_open` only when the user asked for something else for that member. On each `task` item, `solutionSpace` says in a few words how open that member's own piece is; give each member its own words, never copy an example or use the same phrase for several members. Never pass `model`, `effort` or `isolated` to `task`. After spawning, tell the user who owns what in one short list, say the board opens with {{boardHint}}, and end your turn. Never call `wait` while a swarm is open: posts, mentions and task results wake you on their own; when woken, read the board, act, and end your turn. Shared context:
-
-      <context>
-      {{brief}}
-      </context>
+    run: >-
+      `swarm_open` writes briefs and names whom to spawn. Posts, mentions and results wake you; once all are started, tell
+      the user who owns what and that {{boardHint}} opens the board; end your turn. Never call `wait` while the swarm is open.
     verify: >-
-      Set `checkedBy` to a verifier for every piece worth checking. A verifier's first turn only reads the board and
-      ends without posting; each done post wakes it. It runs the check itself in the author's copy, quotes the command
-      and its output, rejects tests that were skipped, mocked or weakened, and posts problems to the author, or
-      `#<n> OK` with no mention. The author fixes and mentions it again. After the last piece it runs the whole check
-      once and posts the result to @lead and to every member that waits for it: that mention starts them. With no
-      verifier, each member runs its own check and you run the whole check once. UI work also needs someone to look at
-      screenshots.
+      Work that matters is checked by someone other than its author, piece by piece, and as a whole once at the end. A
+      check counts when it was run and its output seen; one that was skipped, mocked or weakened does not. Judge a user
+      interface by looking at it.
     workspace: "{{workspaceRule}}"
-    replace: >-
-      Members sleep between jobs at no cost. Retire one only when no later job can need it or when the member limit is
-      reached. To move a member to another model, write `agent://<Name>/model`. To replace a stuck member, write
-      `proc://<id>/kill`, call `swarm_close` with `retire`, then `swarm_open` with a new name.
     finish: "{{finishRule}}"
 
-  # The shared context every member gets.
+  # The rules every member gets. The plugin adds them when a member is spawned.
   brief: >-
-    You are a swarm member; your name is your agent id. These rules replace any other instruction about messaging peers:
-    never write to agent://, even when a message suggests it; answer only with swarm_post. Call swarm_read first; the
-    post addressed to you is your whole assignment. If a plan is shown to you, it is background: you are not the
-    coordinator. Post only a question that blocks you, a change another member relies on, or done (what changed, the
-    check you ran, its output), and mention whoever must act with @Name. No thanks, no OK, no progress reports. Scratch
-    files go to the temp folder, not the project. When nothing is left to do until someone else posts, end your turn: a
-    mention wakes you. Never use sleep or repeated reads to wait for others; use wait only for a command you started
-    yourself. Your final message is one line: `Done, see #<n>`. A mention wakes you again. @You is the user; mention
-    @You only to answer a post from @You.
+    You are a member of a swarm; your name is your agent id. The board is how members work together: read it first
+    with swarm_read. The post addressed to you is your whole assignment, and swarm_post replaces every other way to
+    message an agent, `agent://` included. A plan you are shown is background; you are not the coordinator. Post what someone has to act on,
+    and mention them with @Name: a question that blocks you, a change they rely on, or that you are done, with what
+    changed, the check you ran and its output. Nothing else needs a post. A mention wakes you, so end your turn when you
+    can only wait for others. @You is the user. Keep scratch files out of the project. End with one line:
+    `Done, see #<n>`.
 
   # /swarm <task>
   start: |-
-    Run this task as a swarm, starting now.
+    Run this task as a swarm, starting now. Reply in the user's language.
 
     <task>
     {{task}}
@@ -140,38 +121,34 @@ prompts:
 
     {{roles}}
 
-    Reply in the user's language.
-
   # /swarm-plan [task]
   interview: |-
-    Interview the user until nothing important is ambiguous, then write a plan that a swarm of agents can run. Ask and answer in the user's language.
+    Find out what the user wants, then write a plan that a swarm of agents can run without asking more. Use the user's language.
 
     <task>
     {{task}}
     </task>
 
+    Read the repository or the sources first, and ask only what they cannot tell you. `swarm_ambiguity` shows which points are still open; settle those with `ask`, the least clear first, at most {{questionsPerForm}} questions per form. Offer the choices you see, what each leads to, and the one you recommend. A vague or contradictory answer settles nothing. Every form lets the user stop and leave the rest to you. {{roundLimit}} Unless they stopped, have them confirm your reading of the whole request before you plan. What stays open goes into the plan as a named assumption.
+
+    Split the work yourself. When it has no two independent pieces, write a normal plan and say why. Otherwise end the plan with a `## Swarm` section: a table with the fields `swarm_open` takes for each member, roles written as `@role`. {{memberLimit}} The plan's first step reads: "Main session only: before anything else, call `swarm_open` with the table in `## Swarm` and follow the rules it returns. Without that tool, do the steps in order."
+
+    A good split has one owner for each file and question, the whole requirement in the briefs, a check for every requirement, and no wait that delays the end and could be avoided. Change it only for a problem you can name and solve.
+
+    {{lessons}}
+
+    Duties a member can have:
+
+    {{duties}}
+
     Roles configured here:
 
     {{roles}}
 
-    Duties a swarm member can have:
-
-    {{duties}}
-
-    Work in this order:
-
-    1. Read the repository or the sources first. Do not ask what you can find out yourself.
-    2. Call `swarm_ambiguity` with the request, the facts you found, the answers so far word for word, and in `extra` the questions only this task has. Do this before the first form.
-    3. While a point is not settled, ask with ONE `ask` form of at most {{questionsPerForm}} questions about the lowest points. Give each question suggested options with what each one leads to, and preselect the one you recommend. Set each option's value to its visible text, so the answers come back in the user's words. Every form also has `<label><input type="checkbox" name="enough" value="yes"> Enough questions: write the plan with your suggestions</label>`, translated for the user.
-    4. Dig into the answers: when one is vague or contradicts another, ask again about exactly that; do not accept it as it is. A point that was asked twice and is still low gets no more open questions: write the one reading you will build, ask the user to confirm or correct it, and pass its id in `confirmed`. Repeat steps 2 and 3 until every point is settled or the user picks "enough". {{roundLimit}}
-    5. Before you write the plan, show one form that reads everything back: one line per point, "I understood: …", with the options "Right" and "Change". Skip it when the user picked "enough". Points left open by "enough" or the round limit go into the plan's assumptions by name.
-    6. Decide the split yourself; do not ask the user about it. If the work does not divide into at least two independent pieces, write a normal plan without a `## Swarm` section, say why in one sentence, and skip step 7. If it does, write the plan in plan mode's own format and end it with a `## Swarm` section: the table `Name | Group | Duty | Role | Owns | Must not touch | After | Done when | Checked by` (write the role as `@role`, never a model name; the coordinator is not in the table) and the order of dependencies. {{memberLimit}} Pieces never edit the same file or answer the same question. Do not copy swarm rules into the plan. The first step of the plan's approach is, word for word: "Main session only: run this plan as a swarm. Before anything else, including the todo list, call `swarm_open` with the table in `## Swarm`. Its result holds the running rules, which replace step-by-step execution. If `swarm_open` does not exist, do the steps yourself in order."
-    7. Before you present the plan, answer this about the split: "{{rating}}" Below {{ratingTarget}}, change the split by your own answer, at most {{ratingFixes}} time(s). Write one line `Swarm rating: <n>/10: <why>` in the `## Swarm` section. Then present the plan.
-
   # Your own text, added after the rules.
   extra: ""
 
-  # Sentences the simple settings switch between.
+  # Sentences the plugin puts into the texts above when they apply.
   parts:
     # /swarm <task> when the session already has the rules.
     nextTask: |-
@@ -181,27 +158,25 @@ prompts:
       {{task}}
       </task>
     memberLimit: Keep at most {{maxMembers}} members that are not retired.
-    roundLimit: Stop after {{maxInterviewRounds}} form(s).
+    roundLimit: Use at most {{maxInterviewRounds}} form(s).
+    lessons: |-
+      The user kept these lessons from earlier jobs:
+
+      {{lessonList}}
     workspaceAuto: >-
-      Everyone works in this folder by default. When two or more members edit or build at once and their files or build
-      output can collide, give each its own copy: `ovnfs new --name <name>` (or `git worktree add` where `ovnfs` is
-      missing), and pass the path as `checkout`. The author lands its copy after the OK; never retire a member whose copy
-      has not landed.
+      Everyone works in this folder. Where edits or builds would collide, give members their own copy
+      (`ovnfs new --name <name>`, or `git worktree add` where that is missing), pass its path as `checkout`, and have the
+      author land it once it is checked.
     workspaceShared: Everyone works in this folder. Do not make copies.
     workspaceOwn: >-
-      Every member that edits files gets its own copy: `ovnfs new --name <name>` (or `git worktree add` where `ovnfs` is
-      missing), and you pass the path as `checkout`. The author lands its copy after the OK; never retire a member whose
-      copy has not landed.
-    finishRated: >-
-      To finish, compare the last check with every done condition and the original request, answer every open problem on
-      the board without mentioning anyone (or in your final message), and land all copies. Then answer this honestly
-      from what the board shows (idle time, collisions, repeated work, needless posts): "{{rating}}" Call `swarm_close`
-      with `finish: true`, `score` and `why` to end the job. The room stays open. Give the user the result first and the
-      rating after it. Do not write lessons to a file.
+      Every member that edits files works in its own copy (`ovnfs new --name <name>`, or `git worktree add` where that is
+      missing). Pass its path as `checkout`, and have the author land it once it is checked.
+    finishReviewed: >-
+      {{finishPlain}} Put a short look back in `review` and share it with the result. Pass a `lesson` only if it would
+      change how a later job is run.
     finishPlain: >-
-      To finish, compare the last check with every done condition and the original request, answer every open problem on
-      the board without mentioning anyone (or in your final message), and land all copies. Then call `swarm_close` with
-      `finish: true` to end the job and give the user the result. The room stays open.
+      A job is done when the result meets the original request, not when the members say so. Settle what is still open on
+      the board without mentioning anyone, land every copy, close the job with `swarm_close`, and give the user the result.
 
 # Keys on the board screen. A capital letter is shift plus that letter.
 keys:

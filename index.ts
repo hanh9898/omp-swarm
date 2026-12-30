@@ -20,15 +20,18 @@ import {
 	type HostFacts,
 	isTaggedAgent,
 	loadConfig,
+	memberBrief,
 	memberLimit,
 	planPrompt,
+	projectFile,
 	type RoleInfo,
 	rulesText,
 	swarmPrompt,
 	usableDuties,
+	userFile,
 	type Values,
 } from "./config";
-import { editConfig } from "./config-menu";
+import { editConfig, saveLesson } from "./config-menu";
 import { COMPLETIONS, HELP, NEXT } from "./help";
 import {
 	activeJob,
@@ -255,7 +258,9 @@ const OPEN_PARAMS = {
 					owns: string("What this member makes or answers: files, questions, exact scope"),
 					avoid: string("What it must not touch, and who owns that"),
 					done: string("Observable check that tells the work is finished: a command, a test, a rubric"),
-					checkedBy: string("Name of the member that checks it. Absent: @lead"),
+					checkedBy: string(
+						"Name of the member that checks it; set it for every piece worth checking. Absent: @lead",
+					),
 					checkout: string("Folder of its own copy, if it has one"),
 					after: {
 						type: "array",
@@ -284,8 +289,10 @@ const CLOSE_PARAMS = {
 			},
 		},
 		finish: { type: "boolean", description: "Finish the current job: the work is done" },
-		score: { type: "number", minimum: 1, maximum: 10, description: "Your rating of the swarm" },
-		why: string("Why not a 10, and what would make it one"),
+		review: string("How the job went, judged from the board: whether the request was met, and what cost the most time"),
+		lesson: string(
+			"One rule for later jobs that would have helped here and will matter again. The user decides whether to keep it. Leave it out when there is none, or when the rules already say it",
+		),
 	},
 };
 
@@ -314,7 +321,8 @@ const AMBIGUITY_PARAMS = {
 		confirmed: {
 			type: "array",
 			items: { type: "string" },
-			description: "Ids of points the user confirmed in so many words",
+			description:
+				"Ids of points where the user agreed to your own written reading. Use it for a point that is still unclear after asking twice",
 		},
 	},
 	required: ["request", "facts", "answers"],
@@ -337,8 +345,8 @@ export interface ReadDetails {
 }
 export interface CloseDetails {
 	title: string;
-	score?: number;
-	why?: string;
+	review?: string;
+	lesson?: string;
 	ms?: number;
 	retired: { name: string; reason: string }[];
 	finish: boolean;
@@ -629,6 +637,8 @@ export function register(
 	let ruledSession: string | undefined;
 	/** Session file a plan approval's new session came from, until its first prompt. */
 	let previousSessionFile: string | undefined;
+	/** Lesson of the job just finished, waiting for a quiet moment to ask whether to keep it. */
+	let pendingLesson: string | undefined;
 	const feed = view.createFeed({ path: currentPath, agent: id => registry().get(id) });
 	const lead = { stopped: false, sawWork: false, reminded: false };
 	let mainCtx: ExtensionContext | undefined;
@@ -765,6 +775,7 @@ export function register(
 		dismissedAt = -1;
 		ruledSession = undefined;
 		previousSessionFile = undefined;
+		pendingLesson = undefined;
 		forgetLink();
 		forgetBoards();
 		Object.assign(lead, { stopped: false, sawWork: false, reminded: false });
@@ -1004,7 +1015,7 @@ export function register(
 		return { model: models, note: `swarm role @${role}` };
 	});
 
-	pi.on("tool_call", (event, ctx) => {
+	pi.on("tool_call", async (event, ctx) => {
 		if (ctx.agent.kind !== "main") return undefined;
 		if (event.toolName !== "eval" && event.toolName !== "task") return undefined;
 		const asked = event.input as Record<string, unknown>;
@@ -1025,10 +1036,9 @@ export function register(
 			}
 			return undefined;
 		}
-		const names = Array.isArray(asked.tasks)
-			? asked.tasks.map(item => (item as Record<string, unknown> | undefined)?.name)
-			: [asked.name];
-		for (const name of names) {
+		const items: unknown[] = Array.isArray(asked.tasks) ? asked.tasks : [asked];
+		for (const item of items) {
+			const name = (item as Record<string, unknown> | undefined)?.name;
 			if (typeof name !== "string") continue;
 			const member = board.members.find(known => known.name === name && known.retired === undefined);
 			if (!member || registry().get(name)) continue;
@@ -1037,20 +1047,81 @@ export function register(
 				return { block: true, reason: blockedReason(name, waiting) };
 			}
 		}
-		// `effort` would override the thinking level of the member's role.
-		let changed = false;
-		const withoutEffort = (item: Record<string, unknown>): Record<string, unknown> => {
-			if (!("effort" in item) || !board.members.some(member => member.name === item.name && member.role)) return item;
-			changed = true;
-			const { effort: _effort, ...rest } = item;
+		const isMember = (item: unknown): item is Record<string, unknown> => {
+			const name = (item as Record<string, unknown> | undefined)?.name;
+			return (
+				typeof name === "string" &&
+				board.members.some(known => known.name === name && known.retired === undefined && !known.joined)
+			);
+		};
+		if (!items.some(isMember)) return undefined;
+		const [config, host] = await Promise.all([readConfig(ctx.cwd), hostFacts(ctx.cwd)]);
+		const rules = memberBrief(config, host);
+		const strip = (item: Record<string, unknown>): Record<string, unknown> => {
+			if (!isMember(item)) return item;
+			if (!("model" in item) && !("effort" in item) && !("isolated" in item)) return item;
+			const { model: _model, effort: _effort, isolated: _isolated, ...rest } = item;
 			return rest;
 		};
-		const input = withoutEffort(asked);
-		const tasks = Array.isArray(input.tasks) ? { tasks: input.tasks.map(withoutEffort) } : {};
-		return changed ? { input: { ...input, ...tasks } } : undefined;
+		const batch = Array.isArray(asked.tasks);
+		if (batch && items.length > 0 && items.every(isMember)) {
+			let changed = false;
+			const next: Record<string, unknown> = { ...asked };
+			const context = typeof asked.context === "string" ? asked.context : "";
+			if (!context.includes(rules)) {
+				next.context = context === "" ? rules : `${rules}\n\n${context}`;
+				changed = true;
+			}
+			if (asked.wake === undefined) {
+				next.wake = "all";
+				changed = true;
+			}
+			const old = asked.tasks as unknown[];
+			const tasks = old.map(item => strip(item as Record<string, unknown>));
+			if (tasks.some((item, i) => item !== old[i])) {
+				next.tasks = tasks;
+				changed = true;
+			}
+			return changed ? { input: next } : undefined;
+		}
+		const rewrite = (item: unknown): unknown => {
+			if (!isMember(item)) return item;
+			let next = strip(item);
+			const task = next.task;
+			if (typeof task === "string" && !task.includes(rules)) {
+				next = { ...next, task: `${rules}\n\n${task}` };
+			}
+			return next;
+		};
+		if (batch) {
+			const old = asked.tasks as unknown[];
+			const tasks = old.map(rewrite);
+			return tasks.some((item, i) => item !== old[i]) ? { input: { ...asked, tasks } } : undefined;
+		}
+		const next = rewrite(asked);
+		return next !== asked ? { input: next as Record<string, unknown> } : undefined;
 	});
 
 	// ─── Provider errors ───────────────────────────────────────────────────
+
+	/** Asks whether to keep the lesson of a finished job, once the reply has been shown. */
+	async function keepLesson(ctx: ExtensionContext, lesson: string): Promise<void> {
+		const userPath = userFile(pi.pi.getAgentDir());
+		const projectPath = projectFile(ctx.cwd);
+		const choices = ["Do not keep", "For every project"];
+		if (await omp.projectTrusted()) choices.push("For this project (.omp/swarm.yml)");
+		const choice = await ctx.ui.select(`Keep this for later jobs?\n${lesson}`, choices);
+		if (choice === undefined || choice === "Do not keep") return;
+		const path = choice === "For every project" ? userPath : choice === "For this project (.omp/swarm.yml)" ? projectPath : undefined;
+		if (path === undefined) return;
+		const failure = await saveLesson(path, lesson, (file, source, target) => omp.rewrite(file, source, target));
+		if (failure === undefined) {
+			ruledSession = undefined;
+			ctx.ui.notify(`Kept in ${path}. Delete it there when it no longer helps.`, "info");
+		} else {
+			ctx.ui.notify(`The lesson was not kept: ${failure}. It stays on the board.`, "warning");
+		}
+	}
 
 	pi.on("agent_end", async (event, ctx) => {
 		if (event.willContinue) return;
@@ -1058,6 +1129,15 @@ export function register(
 		const stop = last?.role === "assistant" ? last : undefined;
 		if (ctx.agent.kind === "main") {
 			lead.stopped = stop?.stopReason === "aborted";
+			if (pendingLesson !== undefined) {
+				if (ctx.mode === "tui" && ctx.ui.getEditorText() === "") {
+					const lesson = pendingLesson;
+					pendingLesson = undefined;
+					void keepLesson(ctx, lesson);
+				} else if (ctx.mode !== "tui") {
+					pendingLesson = undefined;
+				}
+			}
 			return;
 		}
 		if (stop?.stopReason !== "error") return;
@@ -1234,7 +1314,7 @@ export function register(
 		name: "swarm_open",
 		label: "Open swarm",
 		description:
-			"Open the swarm's board, or add members to the open one. Writes each member's brief as a post. Only the coordinator (main agent) can call it, before spawning the members with `task`.",
+			"Open the swarm's board, or give work on the open one: writes each member's brief as a post. A member already in the room gets new work by its old name and duty, and is woken instead of spawned again. Only the coordinator (main agent) can call it, before spawning new members with `task`.",
 		parameters: OPEN_PARAMS,
 		approval: "read",
 		loadMode: "essential",
@@ -1255,6 +1335,18 @@ export function register(
 			if (!current || !activeJob(current)) entries.push({ t: "job", ts, title, task });
 			// All members first: a brief mentions members that come later in the list.
 			for (const member of members) entries.push({ t: "member", ts, ...member });
+			const activeAfter = new Map<string, Member>();
+			for (const known of current?.members ?? []) {
+				if (known.retired === undefined) activeAfter.set(known.name, known);
+			}
+			for (const member of members) activeAfter.set(member.name, member);
+			const checkers = new Map<string, string[]>();
+			for (const member of activeAfter.values()) {
+				if (!member.checkedBy) continue;
+				const list = checkers.get(member.checkedBy) ?? [];
+				list.push(member.name);
+				checkers.set(member.checkedBy, list);
+			}
 			const waiters = new Map<string, string[]>();
 			for (const member of members) {
 				for (const target of member.after ?? []) {
@@ -1273,6 +1365,12 @@ export function register(
 				if (waiting?.length) {
 					lines.push(
 						`Waiting for you: ${waiting.join(", ")}. Mention it as soon as what it needs is ready, not before: that starts it.`,
+					);
+				}
+				const checking = checkers.get(name);
+				if (checking?.length) {
+					lines.push(
+						`You check: ${checking.join(", ")}. Each one mentions you when it is done; until then, end your turn. Run the check yourself and send problems to the author. When all have passed, run everything once and mention @lead.`,
 					);
 				}
 				const uid = randomUUID();
@@ -1369,7 +1467,8 @@ export function register(
 			];
 			const lines = [`Posted ${members.length === 1 ? `brief #${last}` : `briefs #${first} to #${last}`}.`];
 			if (spawnable.length > 0) {
-				lines[0] += " Now spawn them with the task tool, using these exact names and agent types.";
+				lines[0] +=
+					" Now spawn them with the task tool, using these exact names and agent types. The board has their briefs and the plugin adds the member rules, so a task only has to point to the board.";
 				lines.push(
 					...spawnable.map(({ name, agent, role }) => `- ${name}: agent ${agent}${role ? ` (@${role}, set for you)` : ""}`),
 				);
@@ -1417,7 +1516,7 @@ export function register(
 		name: "swarm_post",
 		label: "Post to the board",
 		description:
-			"Write a post on the swarm's board. Whoever it mentions (@Name, @Group, @lead, @You, @all) is woken with it; without a mention nobody is.",
+			"Write a post on the swarm's board. Whoever it mentions (@Name, @Group, @lead, @You, @all) is woken with it; without a mention nobody is. @You is the user: a member mentions @You only to answer.",
 		parameters: { type: "object", properties: { text: string("Markdown") }, required: ["text"] },
 		approval: "read",
 		loadMode: "essential",
@@ -1619,18 +1718,18 @@ export function register(
 		name: "swarm_close",
 		label: "Close swarm",
 		description:
-			"Retire members (`retire`) or finish the current job (`finish`). Only the coordinator (main agent) can call it.",
+			"Finish the current job (`finish`), or retire members (`retire`). Retiring stops a member, so keep it for one that is stuck or that no later job needs: a sleeping member costs nothing. Its replacement needs a new name. Only the coordinator (main agent) can call it.",
 		parameters: CLOSE_PARAMS,
 		approval: "read",
 		loadMode: "essential",
 		// The result is drawn in place of the call. omp's own tools use this flag; the type leaves it out.
 		...{ mergeCallAndResult: true },
 		async execute(_id, params, _signal, _onUpdate, ctx) {
-			const { retire = [], finish, score, why } = params as {
+			const { retire = [], finish, review, lesson } = params as {
 				retire?: { name: string; reason: string }[];
 				finish?: boolean;
-				score?: number;
-				why?: string;
+				review?: string;
+				lesson?: string;
 			};
 			if (ctx.agent.kind !== "main") throw new Error("Only the coordinator can close a swarm.");
 			const path = currentPath();
@@ -1648,17 +1747,16 @@ export function register(
 				return { name: member.name, reason };
 			});
 			const { retro } = (await readConfig(ctx.cwd)).values;
-			if (finish && retro && (score === undefined || !why)) {
-				throw new Error("Nothing was written: rate the swarm first, with `score` from 1 to 10 and `why`.");
+			if (finish && retro && !review?.trim()) {
+				throw new Error("Nothing was written: say in `review` how the job went.");
 			}
-			if (score !== undefined && !(score >= 1 && score <= 10)) {
-				throw new Error("Nothing was written: `score` goes from 1 to 10.");
-			}
+			const lessonLine = lesson?.replace(/\s+/g, " ").trim() || undefined;
 
 			const ts = Date.now();
 			const closing: Entry[] = members.map(({ name, reason }) => ({ t: "retire", ts, name, reason }));
-			if (finish) closing.push({ t: "done", ts, score, why });
+			if (finish) closing.push({ t: "done", ts, review, ...(lessonLine !== undefined ? { lesson: lessonLine } : {}) });
 			appendAll(path, closing);
+			if (finish && lessonLine !== undefined) pendingLesson = lessonLine;
 			stopJobs(
 				ctx,
 				members.map(({ name }) => name),
@@ -1711,8 +1809,8 @@ export function register(
 			}
 			const details: CloseDetails = {
 				title: job?.title ?? board.title,
-				score,
-				why,
+				review,
+				lesson: lessonLine,
 				ms: finish && job ? ts - job.openedAt : undefined,
 				retired: members,
 				finish: !!finish,
@@ -1728,7 +1826,7 @@ export function register(
 		name: "swarm_ambiguity",
 		label: "Check for ambiguity",
 		description:
-			"Score how clear a request is, point by point, before a plan is written (/swarm-plan). Returns the points the user has not settled, lowest first.",
+			"Score how clear a request is, point by point, before a plan is written (/swarm-plan). Returns the points the user has not settled, lowest first. Call it again after each round of answers. In `ask`, give every option its visible text as value, so the answers come back in the user's words.",
 		parameters: AMBIGUITY_PARAMS,
 		approval: "read",
 		loadMode: "essential",

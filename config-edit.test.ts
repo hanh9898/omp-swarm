@@ -1,5 +1,18 @@
-import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
+import "./test-omp";
+import * as fsp from "node:fs/promises";
+import {
+	chmodSync,
+	lstatSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionCommandContext } from "@oh-my-pi/pi-coding-agent";
@@ -9,6 +22,7 @@ import { editConfig } from "./config-menu";
 
 const root = mkdtempSync(join(tmpdir(), "omp-swarm-config-test-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
+const filesIn = (dir: string): string[] => readdirSync(dir).filter(name => !name.endsWith(".lock"));
 let cases = 0;
 const freshDir = (): string => {
 	const dir = join(root, String(++cases));
@@ -548,5 +562,202 @@ describe("editConfig", () => {
 		await editConfig(ctx, deps(dir));
 		const parsed = Bun.YAML.parse(readFileSync(path, "utf8")) as { prompts: { brief: string } };
 		expect(parsed.prompts.brief).toBe("New brief.");
+	});
+
+	test("a write-only file reports an error and opens no form", async () => {
+		const dir = freshDir();
+		const path = join(dir, "swarm.yml");
+		writeFileSync(path, "maxMembers: 3\n");
+		chmodSync(path, 0o200);
+		const { ctx, ui } = fakeCtx(dir, { select: ["For me (all projects)"] });
+		try {
+			await editConfig(ctx, deps(dir));
+			expect(ui.selects).toEqual(["Edit swarm config"]);
+			expect(ui.forms).toEqual([]);
+			expect(ui.editors).toEqual([]);
+			expect(ui.notifies.some(note => note.level === "error")).toBe(true);
+			expect(filesIn(dir)).toEqual(["swarm.yml"]);
+		} finally {
+			chmodSync(path, 0o600);
+		}
+		expect(readFileSync(path, "utf8")).toBe("maxMembers: 3\n");
+	});
+
+	const dutySetup = async (dir: string, initial: string) => {
+		const path = join(dir, "swarm.yml");
+		writeFileSync(path, initial);
+		const defaults = await defaultsText();
+		const duty = mergeLists([
+			{ source: "defaults.yml", text: defaults },
+			{ source: path, text: initial },
+		]).lists.duties.verifier!;
+		const { ctx, ui } = fakeCtx(dir, {
+			select: ["For me (all projects)", "Duties", "verifier", "Done"],
+			form: [{ agent: duty.agent, role: "plan", use: duty.use, per: duty.per }],
+		});
+		return { path, ctx, ui };
+	};
+
+	test("a read-only file or an unwritable folder reports an error and keeps the old file", async () => {
+		const initial = "duties:\n  verifier:\n    role: slow\n";
+
+		const readOnlyDir = freshDir();
+		const readOnly = await dutySetup(readOnlyDir, initial);
+		chmodSync(readOnly.path, 0o444);
+		try {
+			await editConfig(readOnly.ctx, deps(readOnlyDir));
+			expect(readOnly.ui.notifies.some(note => note.level === "error")).toBe(true);
+			expect(filesIn(readOnlyDir)).toEqual(["swarm.yml"]);
+		} finally {
+			chmodSync(readOnly.path, 0o644);
+		}
+		expect(readFileSync(readOnly.path, "utf8")).toBe(initial);
+
+		const lockedDir = freshDir();
+		const locked = await dutySetup(lockedDir, initial);
+		chmodSync(lockedDir, 0o555);
+		try {
+			await editConfig(locked.ctx, deps(lockedDir));
+			expect(locked.ui.notifies.some(note => note.level === "error")).toBe(true);
+			expect(filesIn(lockedDir)).toEqual(["swarm.yml"]);
+		} finally {
+			chmodSync(lockedDir, 0o755);
+		}
+		expect(readFileSync(locked.path, "utf8")).toBe(initial);
+	});
+
+	test("a failed write or rename keeps the old file and leaves no temporary file", async () => {
+		const initial = "duties:\n  verifier:\n    role: slow\n";
+
+		for (const [method, message] of [
+			["writeFile", "disk full"],
+			["rename", "rename failed"],
+		] as const) {
+			const dir = freshDir();
+			const setup = await dutySetup(dir, initial);
+			const spy = spyOn(fsp, method).mockImplementationOnce(async () => {
+				throw new Error(message);
+			});
+			try {
+				await editConfig(setup.ctx, deps(dir));
+				expect(setup.ui.notifies.some(note => note.level === "error")).toBe(true);
+				expect(filesIn(dir)).toEqual(["swarm.yml"]);
+			} finally {
+				spy.mockRestore();
+			}
+			expect(readFileSync(setup.path, "utf8")).toBe(initial);
+		}
+	});
+
+	test("the whole-file editor keeps the old file when rename fails", async () => {
+		const dir = freshDir();
+		const path = join(dir, "swarm.yml");
+		const initial = "prompts:\n  brief: Mine.\n";
+		writeFileSync(path, initial);
+		const { ctx, ui } = fakeCtx(dir, {
+			select: ["For me (all projects)", "Whole file"],
+			editor: ["maxMembers: 4\n"],
+		});
+		const spy = spyOn(fsp, "rename").mockImplementationOnce(async () => {
+			throw new Error("rename failed");
+		});
+		try {
+			await editConfig(ctx, deps(dir));
+			expect(ui.notifies.some(note => note.level === "error")).toBe(true);
+			expect(filesIn(dir)).toEqual(["swarm.yml"]);
+		} finally {
+			spy.mockRestore();
+		}
+		expect(readFileSync(path, "utf8")).toBe(initial);
+	});
+
+	test("a file changed while the menu is open is not overwritten and the entered text is shown", async () => {
+		const dir = freshDir();
+		const path = join(dir, "swarm.yml");
+		writeFileSync(path, "prompts:\n  brief: Mine.\n");
+		const { ctx, ui } = fakeCtx(dir, {
+			select: ["For me (all projects)", "Prompts", "brief", "Done"],
+			editor: ["New brief.", undefined],
+		});
+		await editConfig(
+			ctx,
+			deps(dir, (_path, source, target) => {
+				writeFileSync(path, "prompts:\n  brief: Other.\n");
+				return keepComments(source, target);
+			}),
+		);
+		expect(readFileSync(path, "utf8")).toBe("prompts:\n  brief: Other.\n");
+		expect(ui.notifies.some(note => note.level === "error" && note.text.includes("the file changed"))).toBe(true);
+		expect(ui.editors).toHaveLength(2);
+		expect(ui.editors[1]?.text).toContain("New brief.");
+		expect(filesIn(dir)).toEqual(["swarm.yml"]);
+	});
+
+	test("a file missing at the start and created before saving is not overwritten", async () => {
+		const dir = freshDir();
+		const path = join(dir, "swarm.yml");
+		const { ctx, ui } = fakeCtx(dir, {
+			select: ["For me (all projects)", "Prompts", "brief", "Done"],
+			editor: ["New brief.", undefined],
+		});
+		await editConfig(
+			ctx,
+			deps(dir, (_path, _source, target) => {
+				writeFileSync(path, "prompts:\n  brief: Other.\n");
+				return Bun.YAML.stringify(target);
+			}),
+		);
+		expect(readFileSync(path, "utf8")).toBe("prompts:\n  brief: Other.\n");
+		expect(ui.notifies.some(note => note.level === "error" && note.text.includes("the file changed"))).toBe(true);
+		expect(ui.editors[1]?.text).toContain("New brief.");
+		expect(filesIn(dir)).toEqual(["swarm.yml"]);
+	});
+
+	test("the whole-file editor keeps the entered text when the file changes underneath", async () => {
+		const dir = freshDir();
+		const path = join(dir, "swarm.yml");
+		writeFileSync(path, "prompts:\n  brief: Mine.\n");
+		const { ctx, ui } = fakeCtx(dir, {
+			select: ["For me (all projects)", "Whole file"],
+			editor: ["prompts:\n  brief: Changed.\n", undefined],
+		});
+		const realChmod = fsp.chmod;
+		const spy = spyOn(fsp, "chmod").mockImplementation(async (file, mode) => {
+			writeFileSync(path, "prompts:\n  brief: Other.\n");
+			return realChmod(file, mode);
+		});
+		try {
+			await editConfig(ctx, deps(dir));
+		} finally {
+			spy.mockRestore();
+		}
+		expect(readFileSync(path, "utf8")).toBe("prompts:\n  brief: Other.\n");
+		expect(ui.editors).toHaveLength(2);
+		expect(ui.editors[1]?.title).toContain("the file changed while you were editing it");
+		expect(ui.editors[1]?.text).toBe("prompts:\n  brief: Changed.\n");
+		expect(filesIn(dir)).toEqual(["swarm.yml"]);
+	});
+
+	test("a symlink is followed and stays a link, and the old mode is kept", async () => {
+		const dir = freshDir();
+		const targetDir = join(dir, "target");
+		mkdirSync(targetDir);
+		const target = join(targetDir, "swarm.yml");
+		writeFileSync(target, "prompts:\n  brief: Mine.\n");
+		chmodSync(target, 0o640);
+		const link = join(dir, "swarm.yml");
+		symlinkSync("target/swarm.yml", link);
+		const { ctx } = fakeCtx(dir, {
+			select: ["For me (all projects)", "Prompts", "brief", "Done"],
+			editor: ["New brief."],
+		});
+		await editConfig(ctx, deps(dir));
+		expect(lstatSync(link).isSymbolicLink()).toBe(true);
+		expect((Bun.YAML.parse(readFileSync(target, "utf8")) as { prompts: { brief: string } }).prompts.brief).toBe(
+			"New brief.",
+		);
+		expect(statSync(target).mode & 0o777).toBe(0o640);
+		expect(filesIn(dir).sort()).toEqual(["swarm.yml", "target"]);
+		expect(filesIn(targetDir)).toEqual(["swarm.yml"]);
 	});
 });

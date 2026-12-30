@@ -21,7 +21,8 @@ export interface Lists {
 	duties: Record<string, DutyDef>;
 	helpers: Record<string, string>;
 	checks: Record<string, string>;
-	prompts: Record<"rating" | "brief" | "start" | "interview" | "extra", string> & {
+	lessons: string[];
+	prompts: Record<"brief" | "start" | "interview" | "extra", string> & {
 		rules: Record<string, string>;
 		parts: Record<string, string>;
 	};
@@ -44,8 +45,6 @@ export interface Values {
 	maxInterviewRounds: number;
 	questionsPerForm: number;
 	maxExtraQuestions: number;
-	ratingTarget: number;
-	ratingFixes: number;
 }
 
 export interface Config {
@@ -128,7 +127,7 @@ const KEY_LIST: Check = {
 	want: "a list of keys",
 };
 const DUTY_FIELDS: Record<string, Check> = { agent: TEXT, role: TEXT, use: TEXT, first: FLAG, per: COUNT, from: COUNT };
-const PROMPT_TEXTS = ["rating", "brief", "start", "interview", "extra"] as const;
+const PROMPT_TEXTS = ["brief", "start", "interview", "extra"] as const;
 
 const isMap = (value: unknown): value is YamlMap =>
 	typeof value === "object" && value !== null && !Array.isArray(value);
@@ -149,7 +148,8 @@ export function mergeLists(layers: { source: string; text: string | undefined }[
 		duties: {},
 		helpers: {},
 		checks: {},
-		prompts: { rating: "", brief: "", start: "", interview: "", extra: "", rules: {}, parts: {} },
+		lessons: [],
+		prompts: { brief: "", start: "", interview: "", extra: "", rules: {}, parts: {} },
 		keys: {},
 	};
 	let defaults: Lists | undefined;
@@ -220,7 +220,17 @@ export function mergeLists(layers: { source: string; text: string | undefined }[
 		for (const [section, value] of Object.entries(parsed)) {
 			if (section === "helpers" || section === "checks") flat(section, value, lists[section], TEXT, false);
 			else if (section === "keys") flat("keys", value, lists.keys, KEY_LIST, true, keyLayers);
-			else if (section === "duties") {
+			else if (section === "lessons") {
+				if (value !== null) {
+					if (!Array.isArray(value) || !value.every(item => typeof item === "string" && item.trim() !== "")) {
+						warn(["lessons"], "lessons must be a list of texts");
+					} else {
+						for (const item of value as string[]) {
+							if (!lists.lessons.includes(item)) lists.lessons.push(item);
+						}
+					}
+				}
+			} else if (section === "duties") {
 				entries(section, value, lists.duties, (id, duty) => {
 					if (duty === null) {
 						delete lists.duties[id];
@@ -504,7 +514,7 @@ const capital = (text: string): string => text.charAt(0).toUpperCase() + text.sl
 /** Every value a prompt can use, inner texts already filled. */
 function promptVars(config: Config, host: HostFacts): Record<string, string> {
 	const { values, lists, warnings } = config;
-	const { rating, brief, parts } = lists.prompts;
+	const { brief, parts } = lists.prompts;
 	const limit = memberLimit(values, host.maxConcurrency);
 	const vars: Record<string, string> = {};
 	for (const [key, value] of Object.entries(values)) vars[key] = String(value);
@@ -512,22 +522,30 @@ function promptVars(config: Config, host: HostFacts): Record<string, string> {
 	vars.boardHint = values.boardKey ? `\`${values.boardKey}\` or \`/swarm board\`` : "`/swarm board`";
 	vars.duties = dutyTable(config, host.agents);
 	vars.roles = roster(lists, host.roles);
-	vars.rating = fill(rating, vars, warnings);
 	vars.brief = fill(brief, vars, warnings);
 	const part = (name: string): string => fill(parts[name] ?? "", vars, warnings);
+	vars.lessonList = lists.lessons.map(lesson => `- ${lesson}`).join("\n");
+	vars.lessons = lists.lessons.length > 0 ? part("lessons") : "";
 	vars.memberLimit = limit > 0 ? part("memberLimit") : "";
 	vars.roundLimit = values.maxInterviewRounds > 0 ? part("roundLimit") : "";
 	vars.workspaceRule = part(`workspace${capital(values.workspace)}`);
-	vars.finishRule = part(values.retro ? "finishRated" : "finishPlain");
+	vars.finishPlain = part("finishPlain");
+	vars.finishRule = part(values.retro ? "finishReviewed" : "finishPlain");
 	return vars;
 }
 
-/** The coordinator's rules, numbered, with the user's own text at the end. */
+/** The rules every member gets when the plugin spawns it. */
+export function memberBrief(config: Config, host: HostFacts): string {
+	return promptVars(config, host).brief;
+}
+
+/** The coordinator's rules, numbered, then the kept lessons, then the user's own text. */
 export function rulesText(config: Config, host: HostFacts, vars = promptVars(config, host)): string {
 	const rules = Object.values(config.lists.prompts.rules).map(rule => fill(rule, vars, config.warnings).trim());
 	const numbered = rules.filter(rule => rule !== "").map((rule, i) => `${i + 1}. ${rule}`);
+	const lessons = vars.lessons.trim();
 	const extra = fill(config.lists.prompts.extra, vars, config.warnings).trim();
-	return [...numbered, ...(extra ? [extra] : [])].join("\n\n");
+	return [...numbered, ...(lessons ? [lessons] : []), ...(extra ? [extra] : [])].join("\n\n");
 }
 
 export function swarmPrompt(task: string, config: Config, host: HostFacts, ruled = false): string {
@@ -537,6 +555,12 @@ export function swarmPrompt(task: string, config: Config, host: HostFacts, ruled
 }
 
 export function planPrompt(task: string, config: Config, host: HostFacts): string {
-	const vars = { ...promptVars(config, host), task: task || "Plan the work discussed in this conversation." };
-	return fill(config.lists.prompts.interview, vars, config.warnings);
+	const vars: Record<string, string> = {
+		...promptVars(config, host),
+		task: task || "Plan the work discussed in this conversation.",
+	};
+	let template = config.lists.prompts.interview;
+	// No lessons: drop the placeholder line and the blank line after it, not the user's own text.
+	if (vars.lessons === "") template = template.replace(/\{\{\s*lessons\s*\}\}\r?\n(?:[ \t]*\r?\n)?/g, "");
+	return fill(template, vars, config.warnings);
 }

@@ -1,7 +1,9 @@
 // /swarm config: edit swarm.yml through menus and forms, or the whole file.
 
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { access, chmod, lstat, mkdir, readFile, readlink, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import type { ExtensionCommandContext } from "@oh-my-pi/pi-coding-agent";
 import { defaultsText, type HostFacts, keyId, mergeLists, projectFile, userFile } from "./config";
 import { setEntry } from "./config-edit";
@@ -44,11 +46,118 @@ function parseFile(text: string): Record<string, unknown> | undefined {
 	}
 }
 
-async function readText(path: string): Promise<string | undefined> {
+const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+const FILE_CHANGED = "the file changed while you were editing it";
+const FILE_BUSY = "the file is being edited by another session";
+
+type LockModule = { tryAcquireFileLock?: (path: string) => { release(): void } | null };
+let lockModule: Promise<LockModule> | undefined;
+
+/**
+ * Resolves a path component by component, following links before applying a later `..` and
+ * canonicalizing folders, so two paths to the same target share one lock and one destination.
+ * A missing final component is allowed; a missing folder before it is created later.
+ */
+async function resolveWriteTarget(input: string): Promise<string> {
+	let current = isAbsolute(input) ? "/" : await realpath(process.cwd()).catch(() => process.cwd());
+	let parts = input.split(/[\\/]+/).filter(part => part !== "" && part !== ".");
+	let links = 0;
+	for (let i = 0; i < parts.length; i++) {
+		const part = parts[i]!;
+		if (part === "..") {
+			current = dirname(current);
+			continue;
+		}
+		const next = join(current, part);
+		let info;
+		try {
+			info = await lstat(next);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			const tail: string[] = [];
+			for (const rest of parts.slice(i)) {
+				if (rest === "..") {
+					if (tail.length > 0) tail.pop();
+					else current = dirname(current);
+				} else tail.push(rest);
+			}
+			return join(current, ...tail);
+		}
+		if (info.isSymbolicLink()) {
+			if (++links > 40) throw new Error("too many levels of symbolic links");
+			const link = await readlink(next);
+			const linkParts = link.split(/[\\/]+/).filter(part => part !== "" && part !== ".");
+			if (isAbsolute(link)) current = "/";
+			parts = [...linkParts, ...parts.slice(i + 1)];
+			i = -1;
+			continue;
+		}
+		current = next;
+	}
+	return current;
+}
+
+/** Takes omp's non-blocking cross-process lock on the real target; a busy file is refused, not awaited. */
+async function acquireWriteLock(target: string): Promise<() => void> {
+	lockModule ??= import("@oh-my-pi/pi-utils").then(module => module as LockModule);
+	const native = await lockModule;
+	if (typeof native.tryAcquireFileLock !== "function") throw new Error("omp's file lock is not available");
+	const handle = native.tryAcquireFileLock(target);
+	if (!handle) throw new Error(FILE_BUSY);
+	return () => handle.release();
+}
+
+type ReadOutcome = { kind: "text"; text: string } | { kind: "missing" } | { kind: "error"; message: string };
+
+async function readExisting(path: string): Promise<ReadOutcome> {
 	try {
-		return await readFile(path, "utf8");
-	} catch {
-		return undefined;
+		return { kind: "text", text: await readFile(path, "utf8") };
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "missing" };
+		return { kind: "error", message: errorText(error) };
+	}
+}
+
+/** For layers that are only read to fill in lower values; a missing or unreadable file is skipped. */
+async function readText(path: string): Promise<string | undefined> {
+	const outcome = await readExisting(path);
+	return outcome.kind === "text" ? outcome.text : undefined;
+}
+
+/**
+ * Writes through a temporary file in the same folder and renames it into place, so an interrupted
+ * write leaves the old file intact. A chain of links is followed to the real target and kept as
+ * is, the old file's mode is kept, and a read-only or busy file is refused.
+ */
+async function writeAtomically(path: string, text: string, expected: string | undefined): Promise<void> {
+	const target = await resolveWriteTarget(path);
+	await mkdir(dirname(target), { recursive: true });
+	const release = await acquireWriteLock(target);
+	let temp: string | undefined;
+	try {
+		let mode: number | undefined;
+		try {
+			const info = await stat(target);
+			if (!info.isFile()) throw new Error(`not a file: ${target}`);
+			mode = info.mode & 0o7777;
+			await access(target, constants.W_OK);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+		temp = join(dirname(target), `.${basename(target)}.${process.pid}.${randomUUID()}.tmp`);
+		await writeFile(temp, text, { flag: "wx", mode: mode === undefined ? 0o666 : 0o600 });
+		if (mode !== undefined) await chmod(temp, mode);
+		const current = await readExisting(target);
+		if (current.kind === "error") throw new Error(current.message);
+		const currentText = current.kind === "text" ? current.text : undefined;
+		if (currentText !== expected) throw new Error(FILE_CHANGED);
+		await rename(temp, target);
+		temp = undefined;
+	} catch (error) {
+		if (temp) await unlink(temp).catch(() => {});
+		throw error;
+	} finally {
+		await release();
 	}
 }
 
@@ -85,12 +194,74 @@ function keyClashes(
 	return out;
 }
 
+/** Comments in a YAML text: `#` at the start of a line or after whitespace, outside quotes. */
+function comments(text: string): string[] {
+	const out: string[] = [];
+	for (const line of text.split(/\r?\n/)) {
+		let single = false;
+		let double = false;
+		for (let i = 0; i < line.length; i++) {
+			const ch = line[i];
+			if (double) {
+				if (ch === "\\") i++;
+				else if (ch === '"') double = false;
+			} else if (single) {
+				if (ch === "'") {
+					if (line[i + 1] === "'") i++;
+					else single = false;
+				}
+			} else if (ch === '"') double = true;
+			else if (ch === "'") single = true;
+			else if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]))) {
+				out.push(line.slice(i).trimEnd());
+				break;
+			}
+		}
+	}
+	return out;
+}
+
 function commentsLost(before: string, after: string): boolean {
-	const kept = new Set(after.split(/\r?\n/).map(line => line.trim()));
-	return before.split(/\r?\n/).some(line => {
-		const trimmed = line.trim();
-		return trimmed.startsWith("#") && !kept.has(trimmed);
-	});
+	const kept = new Set(comments(after));
+	return comments(before).some(comment => !kept.has(comment));
+}
+
+/** Adds one lesson to a swarm.yml, keeping its comments. Returns the reason it failed, or undefined when saved. */
+export async function saveLesson(
+	path: string,
+	lesson: string,
+	rewrite: ConfigMenuDeps["rewrite"],
+): Promise<string | undefined> {
+	const existing = await readExisting(path);
+	if (existing.kind === "error") return existing.message;
+	const source = existing.kind === "text" ? existing.text : "";
+	const expected = existing.kind === "text" ? existing.text : undefined;
+	const parsed = parseFile(source);
+	if (parsed === undefined) return "the file is not valid YAML";
+	const current = parsed.lessons;
+	if (
+		current !== undefined &&
+		current !== null &&
+		(!Array.isArray(current) || !current.every(item => typeof item === "string"))
+	) {
+		return "lessons is not a list";
+	}
+	const lessons = (current ?? []) as string[];
+	if (lessons.includes(lesson)) return undefined;
+	let next: string | undefined;
+	try {
+		next = await rewrite(path, source, { ...parsed, lessons: [...lessons, lesson] });
+	} catch (error) {
+		return error instanceof Error ? error.message : String(error);
+	}
+	if (next === undefined) return "omp cannot rewrite the file";
+	if (commentsLost(source, next)) return "its comments would be lost";
+	try {
+		await writeAtomically(path, next, expected);
+	} catch (error) {
+		return errorText(error);
+	}
+	return undefined;
 }
 
 export async function editConfig(ctx: ExtensionCommandContext, deps: ConfigMenuDeps): Promise<void> {
@@ -106,9 +277,14 @@ export async function editConfig(ctx: ExtensionCommandContext, deps: ConfigMenuD
 
 	const defaults = await defaultsText();
 	const commented = defaults.replace(/^(?!#|$)/gm, "# ");
-	const existing = await readText(filePath);
-	let existed = existing !== undefined;
-	let text = existing ?? commented;
+	const existing = await readExisting(filePath);
+	if (existing.kind === "error") {
+		ctx.ui.notify(existing.message, "error");
+		return;
+	}
+	let existed = existing.kind === "text";
+	let diskText = existing.kind === "text" ? existing.text : undefined;
+	let text = existing.kind === "text" ? existing.text : commented;
 	const parsedFile = parseFile(text);
 	let file: Record<string, unknown> = parsedFile ?? {};
 
@@ -128,8 +304,8 @@ export async function editConfig(ctx: ExtensionCommandContext, deps: ConfigMenuD
 		else ctx.ui.notify(`Saved ${filePath}. Simple values are in /settings, Plugins, ${PLUGIN}.`, "info");
 	};
 
-	const wholeFile = async (initialWarning?: string): Promise<void> => {
-		let current = text;
+	const wholeFile = async (initialWarning?: string, initialText = text): Promise<void> => {
+		let current = initialText;
 		let warning = initialWarning;
 		while (true) {
 			const entered = await ctx.ui.editor(warning ? `swarm.yml — ${warning}` : "swarm.yml", current);
@@ -137,9 +313,19 @@ export async function editConfig(ctx: ExtensionCommandContext, deps: ConfigMenuD
 			current = entered;
 			const warnings = validate(current);
 			if (warnings.length === 0) {
-				await mkdir(dirname(filePath), { recursive: true });
-				await writeFile(filePath, current);
+				try {
+					await writeAtomically(filePath, current, diskText);
+				} catch (error) {
+					const message = errorText(error);
+					ctx.ui.notify(message, "error");
+					if (message === FILE_CHANGED) {
+						warning = message;
+						continue;
+					}
+					return;
+				}
 				text = current;
+				diskText = current;
 				const parsed = parseFile(current);
 				if (parsed !== undefined) file = parsed;
 				existed = true;
@@ -194,9 +380,16 @@ export async function editConfig(ctx: ExtensionCommandContext, deps: ConfigMenuD
 				return false;
 			}
 		}
-		await mkdir(dirname(filePath), { recursive: true });
-		await writeFile(filePath, newText);
+		try {
+			await writeAtomically(filePath, newText, diskText);
+		} catch (error) {
+			const message = errorText(error);
+			ctx.ui.notify(message, "error");
+			if (message === FILE_CHANGED) await wholeFile(message, newText);
+			return false;
+		}
 		text = newText;
+		diskText = newText;
 		file = target;
 		existed = true;
 		notifySaved();
@@ -421,7 +614,6 @@ export async function editConfig(ctx: ExtensionCommandContext, deps: ConfigMenuD
 	const promptsMenu = async (): Promise<void> => {
 		const prompts = effective().prompts;
 		const pieces: { label: string; path: string[]; text: string }[] = [
-			{ label: "rating", path: ["prompts", "rating"], text: prompts.rating },
 			{ label: "brief", path: ["prompts", "brief"], text: prompts.brief },
 			{ label: "start", path: ["prompts", "start"], text: prompts.start },
 			{ label: "interview", path: ["prompts", "interview"], text: prompts.interview },

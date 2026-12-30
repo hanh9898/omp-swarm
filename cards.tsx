@@ -55,8 +55,8 @@ export interface ReadDetails {
 
 export interface ClosedDetails {
 	title: string;
-	score?: number;
-	why?: string;
+	review?: string;
+	lesson?: string;
 	ms?: number;
 	retired: { name: string; reason: string }[];
 	finish: boolean;
@@ -144,16 +144,19 @@ export function readView(details: ReadDetails, content: readonly ContentPart[], 
 	);
 }
 
-/** A close: the finished job with its score and time, or the members that were retired. */
+/** A close: the finished job with its time and review, or the members that were retired. */
 export function closedView(details: ClosedDetails, expanded: boolean): JSXNode {
-	const { title, score, why, ms, retired, finish } = details;
+	const { title, review, lesson, ms, retired, finish } = details;
 	const head = finish
-		? `✓ ${title}${score !== undefined ? ` · ${score}/10` : ""}${ms !== undefined ? ` · ${duration(ms)}` : ""}`
+		? `✓ ${title}${ms !== undefined ? ` · ${duration(ms)}` : ""}`
 		: `Retired ${retired.map(({ name }) => name).join(", ")}`;
 	return (
 		<col>
 			<text spans={[{ t: head, s: finish ? "success strong" : "toolTitle strong" }]} truncate="end" />
-			{finish && why && (expanded ? <md text={why} /> : <text spans={[{ t: gist(why), s: "muted" }]} truncate="end" />)}
+			{finish &&
+				review &&
+				(expanded ? <md text={review} /> : <text spans={[{ t: gist(review), s: "muted" }]} truncate="end" />)}
+			{finish && expanded && lesson && <md text={`**For next time** ${lesson}`} />}
 			{retired.length > 0 && (finish || expanded) && (
 				<text
 					spans={[

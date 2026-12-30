@@ -1,6 +1,6 @@
 {
 	"name": "omp-swarm",
-	"version": "0.2.2",
+	"version": "0.3.0",
 	"description": "Agent swarms with a shared board, and an interview-first swarm planner, for omp",
 	"type": "module",
 	"license": "MIT",
@@ -46,7 +46,7 @@
 			"retro": {
 				"type": "boolean",
 				"default": true,
-				"description": "Rate the swarm from 1 to 10 when it finishes."
+				"description": "Look back at how the job went when it finishes, and offer to keep one lesson."
 			},
 			"pingPongLimit": {
 				"type": "number",
@@ -104,19 +104,6 @@
 				"min": 0,
 				"max": 40,
 				"description": "Most points of its own the model may add to the interview."
-			},
-			"ratingTarget": {
-				"type": "number",
-				"default": 10,
-				"min": 1,
-				"max": 10,
-				"description": "A planned split rated below this is revised before you see the plan."
-			},
-			"ratingFixes": {
-				"type": "number",
-				"default": 1,
-				"min": 0,
-				"description": "Most revisions of the split before the plan is shown. 0: rate only."
 			}
 		}
 	}

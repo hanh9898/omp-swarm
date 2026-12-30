@@ -86,7 +86,7 @@ describe("board file", () => {
 	});
 
 	test("a second open starts over", () => {
-		const board = fold(lines(open("first"), post("A", "old"), { t: "close", ts: 2 }, open("second"), post("A", "new")));
+		const board = fold(lines(open("first"), post("A", "old"), open("second"), post("A", "new")));
 		expect(board?.title).toBe("second");
 		expect(board?.closed).toBeUndefined();
 		expect(board?.posts.map(({ n, text }) => [n, text])).toEqual([[1, "new"]]);
@@ -205,7 +205,7 @@ describe("configuration", () => {
 	test("switches leave out what they switch off", async () => {
 		const rules = async (stored: Record<string, unknown>, maxConcurrency: number) =>
 			rulesText(await configured(undefined, undefined, stored), host({ maxConcurrency }));
-		const rated = "scale of 1 to 10";
+		const rated = "`review`";
 		expect(await rules({}, 32)).toContain(rated);
 		expect(await rules({ retro: false }, 32)).not.toContain(rated);
 		expect(await rules({ maxMembers: 0 }, 0)).not.toMatch(/at most \d+ members/);
@@ -275,6 +275,7 @@ interface Swarm {
 		confirm(title: unknown, body: unknown): Promise<boolean>;
 		editor(title: unknown, text: string): Promise<string | undefined>;
 		input(title: string, placeholder?: string): Promise<string | undefined>;
+		getEditorText(): string;
 		custom<T>(
 			factory: (ui: unknown, theme: unknown, keybindings: unknown, done: (result: T) => void) => unknown,
 			options?: unknown,
@@ -327,6 +328,7 @@ function plugin(settings: Record<string, unknown> = {}): Swarm {
 		confirm: async () => true,
 		editor: async (_title, text) => text,
 		input: async () => undefined,
+		getEditorText: () => "",
 		custom: async () => {
 			throw new Error("custom UI not stubbed");
 		},
@@ -650,8 +652,7 @@ describe("fast paths", () => {
 			await swarm.call("swarm_close", {
 				retire: [{ name: "A", reason: "done" }],
 				finish: true,
-				score: 8,
-				why: "ok",
+				review: "ok",
 			});
 			const opens = spy.mock.calls.filter(call => String(call[0]) === swarm.path && call[1] === "a+").length;
 			expect(opens).toBe(1);
@@ -767,6 +768,255 @@ describe("fast paths", () => {
 	});
 });
 
+describe("member rules and lessons", () => {
+	const briefStart = "You are a member of a swarm";
+
+	async function closedWithLesson(swarm: Swarm, lesson = "Run the tests before posting."): Promise<void> {
+		await swarm.call("swarm_open", opening(asked("A")));
+		await swarm.call("swarm_close", { finish: true, review: "It went well.", lesson });
+	}
+
+	test("a batch of members gets the rules in context and wake all", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("A"), asked("B")));
+		const tasks = [
+			{ name: "A", task: "do a" },
+			{ name: "B", task: "do b" },
+		];
+		const once = (await swarm.emit("tool_call", {
+			toolName: "task",
+			input: { tasks, context: "lead context" },
+		})) as { input: Record<string, unknown> };
+		expect(once.input.wake).toBe("all");
+		expect(String(once.input.context)).toContain(briefStart);
+		expect(String(once.input.context)).toContain("lead context");
+		expect(String(once.input.context).indexOf(briefStart)).toBe(0);
+		// Already there: nothing is added twice, and a given wake stays as it is.
+		expect(
+			await swarm.emit("tool_call", {
+				toolName: "task",
+				input: { tasks, context: once.input.context, wake: "first" },
+			}),
+		).toBeUndefined();
+	});
+
+	test("a mixed batch puts the rules before each member's task and leaves others alone", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("A")));
+		const outsider = { name: "Stranger", task: "other", model: "m", effort: "hi", isolated: true };
+		const result = (await swarm.emit("tool_call", {
+			toolName: "task",
+			input: { tasks: [{ name: "A", task: "mine" }, outsider] },
+		})) as { input: { tasks: Record<string, unknown>[] } };
+		expect(String(result.input.tasks[0].task)).toContain(briefStart);
+		expect(String(result.input.tasks[0].task)).toMatch(/mine$/);
+		expect(result.input.tasks[1]).toEqual(outsider);
+	});
+
+	test("a single member task gets the rules before its task, once", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("A")));
+		const once = (await swarm.emit("tool_call", {
+			toolName: "task",
+			input: { name: "A", task: "mine", effort: "hi" },
+		})) as { input: Record<string, unknown> };
+		expect(String(once.input.task)).toContain(briefStart);
+		expect(String(once.input.task)).toMatch(/mine$/);
+		expect(once.input).not.toHaveProperty("effort");
+		expect(await swarm.emit("tool_call", { toolName: "task", input: once.input })).toBeUndefined();
+	});
+
+	test("a finished job keeps its lesson on the board as one line", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("A")));
+		await swarm.call("swarm_close", {
+			finish: true,
+			review: "It went well.",
+			lesson: "Run the tests\n  before posting.",
+		});
+		expect(swarm.board()?.jobs[0].done).toMatchObject({
+			review: "It went well.",
+			lesson: "Run the tests before posting.",
+		});
+	});
+
+	test("after a finished job the lesson is offered once the editor is empty", async () => {
+		const swarm = plugin();
+		await closedWithLesson(swarm);
+		const asked = Promise.withResolvers<{ title: string; options: string[] }>();
+		swarm.ui.select = async (title, options) => {
+			asked.resolve({ title: String(title), options: [...(options as string[])] });
+			return "Do not keep";
+		};
+		const c = swarm.ctx(LEAD, { mode: "tui" });
+		await swarm.emit("agent_end", { willContinue: true, messages: [] }, c);
+		await Promise.resolve();
+		expect(await Promise.race([asked.promise.then(() => true), Promise.resolve(false)])).toBe(false);
+		await swarm.emit("agent_end", { willContinue: false, messages: [] }, c);
+		expect(await asked.promise).toEqual({
+			title: "Keep this for later jobs?\nRun the tests before posting.",
+			options: ["Do not keep", "For every project", "For this project (.omp/swarm.yml)"],
+		});
+	});
+
+	test("a draft in the editor postpones the lesson question", async () => {
+		const swarm = plugin();
+		await closedWithLesson(swarm);
+		let calls = 0;
+		swarm.ui.select = async () => {
+			calls++;
+			return "Do not keep";
+		};
+		swarm.ui.getEditorText = () => "half written";
+		const c = swarm.ctx(LEAD, { mode: "tui" });
+		await swarm.emit("agent_end", { willContinue: false, messages: [] }, c);
+		await Promise.resolve();
+		expect(calls).toBe(0);
+		swarm.ui.getEditorText = () => "";
+		const asked = Promise.withResolvers<void>();
+		swarm.ui.select = async () => {
+			calls++;
+			asked.resolve();
+			return "Do not keep";
+		};
+		await swarm.emit("agent_end", { willContinue: false, messages: [] }, c);
+		await asked.promise;
+		expect(calls).toBe(1);
+	});
+
+	test("outside the terminal the lesson is not offered", async () => {
+		const swarm = plugin();
+		await closedWithLesson(swarm);
+		let calls = 0;
+		swarm.ui.select = async () => {
+			calls++;
+			return "Do not keep";
+		};
+		await swarm.emit("agent_end", { willContinue: false, messages: [] }, swarm.ctx(LEAD, { mode: "print" }));
+		await Promise.resolve();
+		expect(calls).toBe(0);
+	});
+
+	test("keeping a lesson for this project writes it and the next /swarm sends it", async () => {
+		const swarm = plugin();
+		swarm.omp.rewrite = async (_path, _source, target) => JSON.stringify(target);
+		await closedWithLesson(swarm, "Check the board before posting.");
+		const kept = Promise.withResolvers<void>();
+		const notify = swarm.ui.notify;
+		swarm.ui.notify = (text, level) => {
+			notify(text, level);
+			if (text.startsWith("Kept in")) kept.resolve();
+		};
+		swarm.ui.select = async () => "For this project (.omp/swarm.yml)";
+		const c = swarm.ctx(LEAD, { mode: "tui" });
+		await swarm.emit("agent_end", { willContinue: false, messages: [] }, c);
+		await kept.promise;
+		const file = join(swarm.dir, ".omp", "swarm.yml");
+		expect(readFileSync(file, "utf8")).toContain("Check the board before posting.");
+		expect(swarm.ui.notifications.at(-1)).toEqual({
+			text: `Kept in ${file}. Delete it there when it no longer helps.`,
+			level: "info",
+		});
+		await swarm.command("swarm", "next job", swarm.ctx(LEAD));
+		expect(swarm.sent.at(-1)).toContain("Check the board before posting.");
+	});
+
+	test("a lesson kept for every project goes to the user file", async () => {
+		const swarm = plugin();
+		swarm.omp.rewrite = async (_path, _source, target) => JSON.stringify(target);
+		await closedWithLesson(swarm, "Check the board first.");
+		const kept = Promise.withResolvers<void>();
+		const notify = swarm.ui.notify;
+		swarm.ui.notify = (text, level) => {
+			notify(text, level);
+			if (text.startsWith("Kept in")) kept.resolve();
+		};
+		swarm.ui.select = async () => "For every project";
+		await swarm.emit("agent_end", { willContinue: false, messages: [] }, swarm.ctx(LEAD, { mode: "tui" }));
+		await kept.promise;
+		const file = join(swarm.dir, "swarm.yml");
+		expect(readFileSync(file, "utf8")).toContain("Check the board first.");
+		expect(swarm.ui.notifications.at(-1)?.text).toBe(`Kept in ${file}. Delete it there when it no longer helps.`);
+	});
+
+	test("Esc keeps nothing and writes no file", async () => {
+		const swarm = plugin();
+		swarm.omp.rewrite = async (_path, _source, target) => JSON.stringify(target);
+		await closedWithLesson(swarm);
+		const asked = Promise.withResolvers<void>();
+		swarm.ui.select = async () => {
+			asked.resolve();
+			return undefined;
+		};
+		await swarm.emit("agent_end", { willContinue: false, messages: [] }, swarm.ctx(LEAD, { mode: "tui" }));
+		await asked.promise;
+		await Promise.resolve();
+		expect(existsSync(join(swarm.dir, ".omp", "swarm.yml"))).toBe(false);
+		expect(existsSync(join(swarm.dir, "swarm.yml"))).toBe(false);
+		expect(swarm.ui.notifications).toEqual([]);
+	});
+
+	test("an untrusted project is not offered as a place to keep the lesson", async () => {
+		const swarm = plugin();
+		await closedWithLesson(swarm);
+		swarm.omp.projectTrusted = async () => false;
+		const asked = Promise.withResolvers<string[]>();
+		swarm.ui.select = async (_title, options) => {
+			asked.resolve([...(options as string[])]);
+			return "Do not keep";
+		};
+		await swarm.emit("agent_end", { willContinue: false, messages: [] }, swarm.ctx(LEAD, { mode: "tui" }));
+		expect(await asked.promise).toEqual(["Do not keep", "For every project"]);
+	});
+
+	test("a lesson that could not be saved is reported and stays on the board", async () => {
+		const swarm = plugin();
+		swarm.omp.rewrite = async () => undefined;
+		await closedWithLesson(swarm, "Keep me anyway.");
+		const warned = Promise.withResolvers<void>();
+		const notify = swarm.ui.notify;
+		swarm.ui.notify = (text, level) => {
+			notify(text, level);
+			if (text.startsWith("The lesson was not kept")) warned.resolve();
+		};
+		swarm.ui.select = async () => "For every project";
+		await swarm.emit("agent_end", { willContinue: false, messages: [] }, swarm.ctx(LEAD, { mode: "tui" }));
+		await warned.promise;
+		expect(swarm.ui.notifications.at(-1)).toEqual({
+			text: "The lesson was not kept: omp cannot rewrite the file. It stays on the board.",
+			level: "warning",
+		});
+		expect(swarm.board()?.jobs[0].done?.lesson).toBe("Keep me anyway.");
+	});
+
+	test("a checker is told what it checks, without a mention that would wake it", async () => {
+		const swarm = plugin();
+		await swarm.call(
+			"swarm_open",
+			opening(asked("Writer", { checkedBy: "Checker" }), asked("Checker", { duty: "verifier" })),
+		);
+		const briefs = swarm.board()?.posts ?? [];
+		const checkerBrief = briefs.find(post => post.text.startsWith("@Checker You own:"))!;
+		expect(checkerBrief.text).toContain(
+			"You check: Writer. Each one mentions you when it is done; until then, end your turn. Run the check yourself and send problems to the author. When all have passed, run everything once and mention @lead.",
+		);
+		expect(checkerBrief.to).toEqual(["Checker"]);
+		expect(briefs.find(post => post.text.startsWith("@Writer You own:"))?.text).not.toContain("You check:");
+	});
+
+	test("a checker already in the room is not told again when it is not in the call", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("Checker", { duty: "verifier" })));
+		const before = swarm.board()?.posts.length ?? 0;
+		await swarm.call("swarm_open", opening(asked("Writer", { checkedBy: "Checker" })));
+		const brief = swarm.board()?.posts.at(-1);
+		expect(brief?.text.startsWith("@Writer You own:")).toBe(true);
+		expect(brief?.text).not.toContain("You check:");
+		expect(swarm.board()?.posts).toHaveLength(before + 1);
+		expect(swarm.woken).toEqual([]);
+	});
+});
+
 describe("spawning members", () => {
 	const spawn = (swarm: Swarm, spawnKey: string) => swarm.emit("before_subagent_spawn", { spawnKey });
 
@@ -786,14 +1036,28 @@ describe("spawning members", () => {
 		expect(await spawn(swarm, "Shape")).toBeUndefined();
 	});
 
-	test("`effort` is dropped for members with a role only", async () => {
+	test("members lose model, effort and isolated, and get the member rules", async () => {
 		const swarm = plugin();
 		await swarm.call("swarm_open", opening(asked("Shape", { duty: "architect" }), asked("Parser")));
-		const tasks = ["Shape", "Parser", "Other"].map(name => ({ name, task: "x", effort: "lo" }));
+		const tasks = ["Shape", "Parser", "Other"].map(name => ({
+			name,
+			task: "x",
+			model: "m",
+			effort: "lo",
+			isolated: true,
+		}));
 		const event = { toolName: "task", input: { context: "c", tasks } };
-		expect(await swarm.emit("tool_call", event)).toEqual({
-			input: { context: "c", tasks: [{ name: "Shape", task: "x" }, tasks[1], tasks[2]] },
-		});
+		const result = (await swarm.emit("tool_call", event)) as { input: Record<string, unknown> };
+		const got = result.input.tasks as Record<string, unknown>[];
+		expect(got[0]).toMatchObject({ name: "Shape" });
+		expect(got[0]).not.toHaveProperty("model");
+		expect(got[0]).not.toHaveProperty("effort");
+		expect(got[0]).not.toHaveProperty("isolated");
+		expect(String(got[0].task)).toContain("You are a member of a swarm");
+		expect(String(got[0].task)).toMatch(/x$/);
+		expect(got[1]).not.toHaveProperty("effort");
+		expect(got[2]).toEqual(tasks[2]);
+		expect(result.input.context).toBe("c");
 		expect(await swarm.emit("tool_call", { toolName: "task", input: { tasks: [tasks[2]] } })).toBeUndefined();
 	});
 
@@ -930,10 +1194,10 @@ describe("members that wait", () => {
 			reason:
 				"Nothing was spawned. Leave out Release: it waits for Checker. A post tells you when it can start. If Checker is done already, ask it to mention @Release.",
 		});
-		expect(await swarm.emit("tool_call", task("Checker"))).toBeUndefined();
+		expect(await swarm.emit("tool_call", task("Checker"))).toMatchObject({ input: { wake: "all" } });
 		// A member omp already knows is not blocked again.
 		swarm.agents.set("Release", { id: "Release", status: "idle" });
-		expect(await swarm.emit("tool_call", task("Release"))).toBeUndefined();
+		expect(await swarm.emit("tool_call", task("Release"))).toMatchObject({ input: { wake: "all" } });
 		swarm.agents.delete("Release");
 		await swarm.call("swarm_post", { text: "@all go" }, "Checker");
 		await swarm.call("swarm_post", { text: "`@Release` and\n```\n@Release\n```" }, "Checker");
@@ -945,7 +1209,7 @@ describe("members that wait", () => {
 			"@lead Release can start: everyone it waits for has handed over. Spawn it now with task (agent task).",
 		]);
 		expect(swarm.woken.some(({ to, body }) => to === LEAD && body.includes("Release can start"))).toBe(true);
-		expect(await swarm.emit("tool_call", task("Release"))).toBeUndefined();
+		expect(await swarm.emit("tool_call", task("Release"))).toMatchObject({ input: { wake: "all" } });
 	});
 
 	test("retiring the member it waits for opens it", async () => {
@@ -1069,7 +1333,7 @@ describe("members that wait", () => {
 	test("a second job keeps the room and the names used", async () => {
 		const swarm = plugin();
 		await swarm.call("swarm_open", opening(asked("A")));
-		await swarm.call("swarm_close", { finish: true, score: 9, why: "x" });
+		await swarm.call("swarm_close", { finish: true, review: "x" });
 		const again = await swarm.call("swarm_open", opening(asked("B")));
 		expect(again).toContain("Now spawn them");
 		expect(swarm.board()?.members.map(member => member.name)).toEqual(["A", "B"]);
@@ -1227,7 +1491,7 @@ describe("author", () => {
 		await swarm.call("swarm_close", { retire: [{ name: "A", reason: "done" }] });
 		expect(swarm.call("swarm_post", { text: "hi" }, "A")).rejects.toThrow("You were retired: done. End your turn.");
 		expect(swarm.call("swarm_read", {}, "A")).rejects.toThrow("You were retired: done. End your turn.");
-		await swarm.call("swarm_close", { finish: true, score: 9, why: "x" });
+		await swarm.call("swarm_close", { finish: true, review: "x" });
 		expect(await swarm.call("swarm_post", { text: "hi" }, "B")).toContain("Post #");
 		await swarm.command("swarm", "off");
 		expect(swarm.call("swarm_post", { text: "hi" }, "B")).rejects.toThrow("The swarm is closed. End your turn.");
@@ -1318,16 +1582,16 @@ test("retiring stops the retired members; finishing leaves the others running", 
 	swarm.agents.set("B", { id: "B", status: "running" });
 	await swarm.call("swarm_close", { retire: [{ name: "A", reason: "done" }] });
 	expect(swarm.cancelled).toEqual(["job1"]);
-	const done = await swarm.call("swarm_close", { finish: true, score: 9, why: "x" });
+	const done = await swarm.call("swarm_close", { finish: true, review: "x" });
 	expect(swarm.cancelled).toEqual(["job1"]);
 	expect(done).toContain("The job is done. The room stays open and its members sleep.");
 	expect(done).toContain("Still working: B. Retire it if it is not needed.");
 });
 
-test("swarm_close asks for a rating only while `retro` is on", async () => {
+test("swarm_close asks for a review only while `retro` is on", async () => {
 	const rated = plugin();
 	await rated.call("swarm_open", opening(asked("A")));
-	expect(rated.call("swarm_close", { finish: true })).rejects.toThrow("rate the swarm");
+	expect(rated.call("swarm_close", { finish: true })).rejects.toThrow("say in `review` how the job went");
 	expect(rated.call("swarm_close", {})).rejects.toThrow("Pass `retire`");
 	const plain = plugin({ retro: false });
 	await plain.call("swarm_open", opening(asked("A")));
@@ -1582,10 +1846,10 @@ describe("swarm mode and rooms", () => {
 		);
 		expect(first).toContain("Now spawn them");
 		await swarm.call("swarm_post", { text: "job one done" }, "Parser");
-		await swarm.call("swarm_close", { finish: true, score: 8, why: "good" });
+		await swarm.call("swarm_close", { finish: true, review: "good" });
 		expect(swarm.board()?.closed).toBeUndefined();
 		expect(swarm.board()?.jobs).toHaveLength(1);
-		expect(swarm.board()?.jobs[0].done).toMatchObject({ score: 8, why: "good" });
+		expect(swarm.board()?.jobs[0].done).toMatchObject({ review: "good" });
 		swarm.agents.set("Parser", { id: "Parser", status: "idle" });
 		swarm.agents.set("Checker", { id: "Checker", status: "idle" });
 		const second = await swarm.call(
@@ -1624,19 +1888,6 @@ describe("swarm mode and rooms", () => {
 		expect(swarm.messages.at(-1)?.message).toMatchObject({ customType: "omp-swarm-rules", display: false });
 	});
 
-	test("a room closed by v0.1.3 opens again with /swarm", async () => {
-		const swarm = plugin();
-		append(swarm.path, open("Old"));
-		append(swarm.path, { t: "member", ts: 1, ...member("Parser") });
-		append(swarm.path, post("Parser", "old work"));
-		append(swarm.path, { t: "close", ts: 2, score: 7, why: "old" });
-		expect(swarm.board()?.closed).toBeDefined();
-		await swarm.command("swarm", "");
-		expect(swarm.board()?.closed).toBeUndefined();
-		expect(swarm.board()?.posts.map(post => post.text)).toEqual(["old work"]);
-		expect(swarm.board()?.members.map(member => member.name)).toEqual(["Parser"]);
-	});
-
 	test("reassigning a member with another duty is refused; a joined member takes it", async () => {
 		const swarm = plugin();
 		await swarm.call("swarm_open", opening(asked("Parser")));
@@ -1662,7 +1913,7 @@ describe("swarm mode and rooms", () => {
 		);
 		await swarm.call("swarm_post", { text: "@Release ready" }, "Checker");
 		expect(swarm.board()?.posts.at(-1)?.text).toContain("Release can start");
-		await swarm.call("swarm_close", { finish: true, score: 9, why: "x" });
+		await swarm.call("swarm_close", { finish: true, review: "x" });
 		await swarm.call(
 			"swarm_open",
 			opening(asked("Checker", { duty: "verifier" }), asked("Release", { after: ["Checker"] })),
@@ -1679,7 +1930,7 @@ describe("swarm mode and rooms", () => {
 		const swarm = plugin();
 		await swarm.call("swarm_open", opening(asked("Parser")));
 		await swarm.call("swarm_post", { text: "old news" }, "Parser");
-		await swarm.call("swarm_close", { finish: true, score: 9, why: "x" });
+		await swarm.call("swarm_close", { finish: true, review: "x" });
 		await swarm.call("swarm_open", opening(asked("Newbie")));
 		expect(swarm.board()?.posts.some(post => post.text === "old news")).toBe(true);
 		const read = await swarm.call("swarm_read", {}, "Newbie");
@@ -1699,8 +1950,8 @@ describe("swarm mode and rooms", () => {
 	test("finish with no job is an error", async () => {
 		const swarm = plugin();
 		await swarm.call("swarm_open", opening(asked("Parser")));
-		await swarm.call("swarm_close", { finish: true, score: 9, why: "x" });
-		expect(swarm.call("swarm_close", { finish: true, score: 9, why: "x" })).rejects.toThrow("No job is running.");
+		await swarm.call("swarm_close", { finish: true, review: "x" });
+		expect(swarm.call("swarm_close", { finish: true, review: "x" })).rejects.toThrow("No job is running.");
 	});
 
 	test("an agent started by the lead joins the room", async () => {
@@ -1788,7 +2039,7 @@ describe("swarm mode and rooms", () => {
 		const swarm = plugin();
 		await swarm.call("swarm_open", opening(asked("A"), asked("B"), asked("X", { after: ["A", "B"] })));
 		swarm.agents.set("X", { id: "X", status: "idle" });
-		await swarm.call("swarm_close", { finish: true, score: 9, why: "x" });
+		await swarm.call("swarm_close", { finish: true, review: "x" });
 		await swarm.call("swarm_open", opening(asked("A"), asked("B"), asked("X", { after: ["A", "B"] })));
 		swarm.woken.length = 0;
 		const first = await swarm.call("swarm_post", { text: "@X first" }, "A");
@@ -1884,7 +2135,7 @@ describe("swarm mode and rooms", () => {
 		const said = await swarm.call("swarm_close", { retire: [{ name: "A", reason: "done" }] });
 		expect(said).toContain("Retired: A.");
 		expect(swarm.board()?.members.find(member => member.name === "A")?.retired).toBe("done");
-		expect(swarm.call("swarm_close", { finish: true, score: 9, why: "x" })).rejects.toThrow("No open swarm.");
+		expect(swarm.call("swarm_close", { finish: true, review: "x" })).rejects.toThrow("No open swarm.");
 	});
 
 	test("a joined member cannot be given a duty that does not exist", async () => {
@@ -2163,7 +2414,7 @@ describe("swarm commands", () => {
 	test("plan approval carries an open room to the new session", async () => {
 		const swarm = plugin();
 		await swarm.call("swarm_open", opening(asked("Parser")));
-		await swarm.call("swarm_close", { finish: true, score: 9, why: "x" });
+		await swarm.call("swarm_close", { finish: true, review: "x" });
 		swarm.agents.set("Parser", { id: "Parser", status: "idle" });
 		const oldFile = join(swarm.dir, "main.jsonl");
 		const newFile = join(swarm.dir, "new.jsonl");
@@ -2220,7 +2471,7 @@ describe("swarm commands", () => {
 	test("resuming the new session still follows the link", async () => {
 		const swarm = plugin();
 		await swarm.call("swarm_open", opening(asked("Parser")));
-		await swarm.call("swarm_close", { finish: true, score: 9, why: "x" });
+		await swarm.call("swarm_close", { finish: true, review: "x" });
 		const oldFile = join(swarm.dir, "main.jsonl");
 		const newFile = join(swarm.dir, "new.jsonl");
 		await approve(swarm, oldFile, newFile, "s1");
@@ -2235,7 +2486,7 @@ describe("swarm commands", () => {
 	test("two approvals in a row keep pointing at the same room", async () => {
 		const swarm = plugin();
 		await swarm.call("swarm_open", opening(asked("Parser")));
-		await swarm.call("swarm_close", { finish: true, score: 9, why: "x" });
+		await swarm.call("swarm_close", { finish: true, review: "x" });
 		const oldFile = join(swarm.dir, "main.jsonl");
 		const newFile = join(swarm.dir, "new.jsonl");
 		const newFile2 = join(swarm.dir, "new2.jsonl");
@@ -2264,7 +2515,7 @@ describe("swarm commands", () => {
 	test("an old member can be given new work after approval", async () => {
 		const swarm = plugin();
 		await swarm.call("swarm_open", opening(asked("Parser")));
-		await swarm.call("swarm_close", { finish: true, score: 9, why: "x" });
+		await swarm.call("swarm_close", { finish: true, review: "x" });
 		swarm.agents.set("Parser", { id: "Parser", status: "idle" });
 		const oldFile = join(swarm.dir, "main.jsonl");
 		const newFile = join(swarm.dir, "new.jsonl");
@@ -2280,7 +2531,7 @@ describe("swarm commands", () => {
 	test("a keep-context approval in the same session does not attach the old room", async () => {
 		const swarm = plugin();
 		await swarm.call("swarm_open", opening(asked("Parser")));
-		await swarm.call("swarm_close", { finish: true, score: 9, why: "x" });
+		await swarm.call("swarm_close", { finish: true, review: "x" });
 		const file = join(swarm.dir, "main.jsonl");
 		const approval = [{ type: "mode_change", mode: "none", data: { approvedPlanFilePath: "local://plan.md" } }];
 		const c = sessionCtx(swarm, file, "s1", approval);
@@ -2388,17 +2639,17 @@ describe("room sessions after a carry-over", () => {
 		const c = join(swarm.dir, "c.jsonl");
 		touchSession(a);
 		await swarm.call("swarm_open", opening(asked("Alpha")));
-		await swarm.call("swarm_close", { finish: true, score: 9, why: "x" });
+		await swarm.call("swarm_close", { finish: true, review: "x" });
 		transcript(a, "Alpha");
 		await approve(swarm, a, b, "s1");
 		touchSession(b);
 		await swarm.call("swarm_open", opening(asked("Beta")));
-		await swarm.call("swarm_close", { finish: true, score: 9, why: "x" });
+		await swarm.call("swarm_close", { finish: true, review: "x" });
 		transcript(b, "Beta");
 		await approve(swarm, b, c, "s1");
 		touchSession(c);
 		await swarm.call("swarm_open", opening(asked("Gamma")));
-		await swarm.call("swarm_close", { finish: true, score: 9, why: "x" });
+		await swarm.call("swarm_close", { finish: true, review: "x" });
 		transcript(c, "Gamma");
 		return { swarm, a, b, c };
 	};
