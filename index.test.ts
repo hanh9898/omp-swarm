@@ -1,4 +1,5 @@
-import { afterAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -371,7 +372,13 @@ function plugin(settings: Record<string, unknown> = {}): Swarm {
 	};
 	const pi = {
 		pi: {
-			AgentRegistry: { global: () => ({ get: (id: string) => agents.get(id), list: () => [...agents.values()] }) },
+			AgentRegistry: {
+				global: () => ({
+					get: (id: string) => agents.get(id),
+					list: () => [...agents.values()],
+					onChange: () => () => {},
+				}),
+			},
 			settings: { getModelRoles: () => roles },
 			getAgentDir: () => dir,
 		},
@@ -573,6 +580,190 @@ describe("swarm_open", () => {
 
 	test("only the coordinator opens a swarm", () => {
 		expect(plugin().call("swarm_open", opening(asked("A")), "Task1")).rejects.toThrow("Only the coordinator");
+	});
+});
+
+describe("fast paths", () => {
+	/** Wakes only when all `count` calls started in the same tick; a sequential caller gets an error instead. */
+	const gateWake = (swarm: Swarm, count: number): void => {
+		let calls = 0;
+		swarm.omp.wake = async () => {
+			calls++;
+			await Promise.resolve();
+			if (calls < count) throw new Error("wake calls did not overlap");
+			return { deliverIrcMessage: async () => "woken" } as never;
+		};
+	};
+	const eight = Array.from({ length: 8 }, (_, i) => `M${i}`);
+
+	test("tool_call with bash or an eval without agent() does not read the board", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("Parser")));
+		// A directory where the board was: reading it would throw.
+		rmSync(swarm.path);
+		mkdirSync(swarm.path);
+		expect(await swarm.emit("tool_call", { toolName: "bash", input: { command: "ls" } })).toBeUndefined();
+		expect(await swarm.emit("tool_call", { toolName: "eval", input: { code: "print(1)", language: "py" } })).toBeUndefined();
+		expect(await swarm.emit("tool_call", { toolName: "read", input: { path: "x" } })).toBeUndefined();
+	});
+
+	test("swarm_open asks omp once for each role, however many members share it", async () => {
+		const swarm = plugin();
+		let calls = 0;
+		swarm.omp.isChatRole = async role => {
+			calls++;
+			return role !== "judge";
+		};
+		await swarm.call(
+			"swarm_open",
+			opening(...eight.map(name => asked(name, { role: "plan" }))),
+		);
+		expect(calls).toBe(1);
+	});
+
+	test("swarm_open wakes all reassigned members at once", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(...eight.map(name => asked(name))));
+		gateWake(swarm, 8);
+		const again = await swarm.call("swarm_open", opening(...eight.map(name => asked(name))));
+		for (const name of eight) expect(again).toContain(`Woken with new work: ${name}. Do not spawn them again.`);
+	});
+
+	test("swarm_open with eight members opens the board for appending once", async () => {
+		const swarm = plugin();
+		mkdirSync(dirname(swarm.path), { recursive: true });
+		const spy = spyOn(fs, "openSync");
+		try {
+			await swarm.call("swarm_open", opening(...eight.map(name => asked(name))));
+			const opens = spy.mock.calls.filter(call => String(call[0]) === swarm.path && call[1] === "a+").length;
+			expect(opens).toBe(1);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	test("swarm_close retires and finishes the job in one append", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("A"), asked("B")));
+		const spy = spyOn(fs, "openSync");
+		try {
+			await swarm.call("swarm_close", {
+				retire: [{ name: "A", reason: "done" }],
+				finish: true,
+				score: 8,
+				why: "ok",
+			});
+			const opens = spy.mock.calls.filter(call => String(call[0]) === swarm.path && call[1] === "a+").length;
+			expect(opens).toBe(1);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	test("swarm_close wakes all members that can start at once", async () => {
+		const swarm = plugin({ maxMembers: 9 });
+		await swarm.call(
+			"swarm_open",
+			opening(asked("Base"), ...eight.map(name => asked(name, { after: ["Base"] }))),
+		);
+		for (const name of eight) swarm.agents.set(name, { id: name, status: "idle" });
+		gateWake(swarm, 8);
+		const closed = await swarm.call("swarm_close", { retire: [{ name: "Base", reason: "done" }] });
+		for (const name of eight) expect(closed).toContain(`Woken: ${name}.`);
+	});
+
+	test("a failed wake does not stop the others in the same call", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("A"), asked("B")));
+		swarm.omp.wake = async id => {
+			if (id === "A") throw new Error("boom");
+			return { deliverIrcMessage: async () => "woken" } as never;
+		};
+		const again = await swarm.call("swarm_open", opening(asked("A"), asked("B")));
+		expect(again).toContain("Could not wake (use write agent://A; boom): A.");
+		expect(again).toContain("Woken with new work: B. Do not spawn them again.");
+	});
+
+	test("two opens at once on an empty room keep both members and briefs", async () => {
+		const swarm = plugin();
+		await Promise.all([
+			swarm.call("swarm_open", opening(asked("Alpha"))),
+			swarm.call("swarm_open", opening(asked("Beta"))),
+		]);
+		const board = swarm.board();
+		expect(board?.members.map(({ name }) => name).sort()).toEqual(["Alpha", "Beta"]);
+		expect(board?.posts).toHaveLength(2);
+		expect(board?.jobs).toHaveLength(1);
+	});
+
+	test("a room turned off while an open waits for the configuration is opened again", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("Alpha")));
+		const gate = Promise.withResolvers<void>();
+		const stored = swarm.omp.stored;
+		swarm.omp.stored = async cwd => {
+			await gate.promise;
+			return stored(cwd);
+		};
+		const pending = swarm.call("swarm_open", opening(asked("Beta")));
+		append(swarm.path, { t: "room", ts: Date.now(), on: false });
+		gate.resolve();
+		await pending;
+		const board = swarm.board();
+		expect(board?.closed).toBeUndefined();
+		expect(board?.members.map(({ name }) => name)).toContain("Beta");
+	});
+
+	test("a joined member named constructor keeps its read place", async () => {
+		const swarm = plugin();
+		await swarm.call("swarm_open", opening(asked("Parser")));
+		const sub = swarm.ctx("constructor", {
+			agent: { kind: "sub", id: "constructor", name: "task", depth: 1, parentId: LEAD },
+		});
+		await swarm.emit(
+			"before_agent_start",
+			{ type: "before_agent_start", reason: "prompt", prompt: "x", systemPrompt: [] },
+			sub,
+		);
+		await swarm.call("swarm_post", { text: "@constructor hello" }, "Parser");
+		expect(await swarm.call("swarm_read", {}, "constructor")).toContain("hello");
+		expect(await swarm.call("swarm_read", {}, "constructor")).toContain("No unread posts.");
+	});
+
+	test("a quiet reminder is not written to the room the session switched to", async () => {
+		const swarm = plugin({ quietMinutes: 1 });
+		const old = Date.now() - 3_600_000;
+		append(swarm.path, { t: "open", ts: old, title: "T", task: "do it" });
+		append(swarm.path, { t: "member", ts: old, ...member("Parser") });
+		let monitor: (() => Promise<void>) | undefined;
+		const ctx = swarm.ctx(LEAD, {
+			setInterval: (fn: () => Promise<void>, ms: number) => {
+				if (ms === 30_000) monitor = fn;
+				return 1;
+			},
+		});
+		await swarm.emit("session_start", {}, ctx);
+		const newFile = join(swarm.dir, "new.jsonl");
+		const newBoard = boardPath(newFile, "s1");
+		append(newBoard, { t: "open", ts: old, title: "T2", task: "do it" });
+		append(newBoard, { t: "member", ts: old, ...member("Other") });
+		const gate = Promise.withResolvers<void>();
+		const stored = swarm.omp.stored;
+		swarm.omp.stored = async cwd => {
+			await gate.promise;
+			return stored(cwd);
+		};
+		const running = monitor?.();
+		// Switch the main session while monitor waits for the configuration.
+		swarm.agents.set(LEAD, {
+			id: LEAD,
+			status: "running",
+			session: { sessionFile: newFile, sessionManager: { getSessionId: () => "s2" } },
+		});
+		gate.resolve();
+		await running;
+		expect((load(swarm.path)?.posts ?? []).filter(post => post.from === MONITOR)).toEqual([]);
+		expect((load(newBoard)?.posts ?? []).filter(post => post.from === MONITOR)).toEqual([]);
 	});
 });
 
@@ -1061,6 +1252,31 @@ describe("swarm_read", () => {
 		expect(second).toContain("#2 @lead → @B");
 		expect(second).toContain("#3 @A\nthird");
 		expect(await swarm.call("swarm_read", {}, "B")).toContain("No unread posts.");
+	});
+
+	test("a first unread post longer than the limit is shown, and left counts unread posts", async () => {
+		const swarm = plugin({ readMaxChars: 1000 });
+		const long = "y".repeat(1200);
+		await swarm.call("swarm_open", opening(asked("A"), asked("B")));
+		await swarm.call("swarm_read", {}, "B");
+		await swarm.call("swarm_post", { text: long }, "A");
+		await swarm.call("swarm_post", { text: "second" }, "A");
+		const read = await swarm.call("swarm_read", {}, "B");
+		expect(read).toContain(`#3 @A\n${long}`);
+		expect(read).not.toContain("#4 @A");
+		expect(read).toContain("1 more post(s)");
+	});
+
+	test("the assignment brief is found for hyphen, underscore, and dotted names", async () => {
+		for (const name of ["A-b_1", "A.b"]) {
+			const swarm = plugin({ readMaxChars: 1000 });
+			append(swarm.path, { t: "open", ts: 1, title: "T", task: "do it" });
+			append(swarm.path, { t: "member", ts: 1, ...member(name) });
+			append(swarm.path, { t: "post", ts: 1, uid: "u1", from: "Other", text: "x".repeat(1200) });
+			append(swarm.path, { t: "post", ts: 1, uid: "u2", from: LEAD, text: `@${name} You own: files` });
+			const read = await swarm.call("swarm_read", {}, name);
+			expect(read).toContain("Your assignment, #2:");
+		}
 	});
 
 	test("a member's own posts are not unread", async () => {

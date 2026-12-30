@@ -5,7 +5,7 @@
 // the board file (store.ts); only the main session keeps state of its own.
 
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
@@ -33,11 +33,15 @@ import { COMPLETIONS, HELP, NEXT } from "./help";
 import {
 	activeJob,
 	append,
+	appendAll,
 	type Board,
 	type BoardMember,
 	boardPath,
 	type Entry,
+	forgetBoards,
 	forgetLink,
+	handoversTo,
+	hasPosted,
 	LEAD,
 	linkedBoard,
 	load,
@@ -47,9 +51,10 @@ import {
 	MONITOR,
 	pingPong,
 	type Post,
-	unreadPosts,
+	postByUid,
+	roomFacts,
+	unreadCount,
 	USER,
-	usedNames,
 	waitsFor,
 } from "./store";
 
@@ -444,28 +449,11 @@ export function register(
 	}
 
 	/** Session files of a room: the one that owns its board, then every session that linked to it. */
-	const rooms = new Map<string, { size: number; mtimeMs: number; files: string[] }>();
 	function roomSessions(board: string): string[] {
-		const stat = existsSync(board) ? statSync(board) : undefined;
-		const cached = rooms.get(board);
-		if (cached && cached.size === (stat?.size ?? -1) && cached.mtimeMs === (stat?.mtimeMs ?? -1)) return cached.files;
 		const files: string[] = [];
-		const add = (file: string | undefined) => {
-			if (file && !files.includes(file)) files.push(file);
-		};
-		add(sessionFileOfBoard(board));
-		if (stat) {
-			for (const line of readFileSync(board, "utf8").split("\n")) {
-				if (!line.startsWith('{"t":"session"')) continue;
-				try {
-					const entry = JSON.parse(line) as Entry;
-					if (entry.t === "session") add(entry.path);
-				} catch {
-					// A line cut short names no session.
-				}
-			}
+		for (const file of [sessionFileOfBoard(board), ...roomFacts(board).sessions]) {
+			if (!files.includes(file)) files.push(file);
 		}
-		rooms.set(board, { size: stat?.size ?? -1, mtimeMs: stat?.mtimeMs ?? -1, files });
 		return files;
 	}
 
@@ -563,17 +551,17 @@ export function register(
 		const uid = randomUUID();
 		append(path, { t: "post", ts: Date.now(), uid, from, text });
 		const board = load(path);
-		const post = board?.posts.find(known => known.uid === uid);
+		const post = board && postByUid(board, uid);
 		if (!board || !post) throw new Error("The post could not be read back from the board.");
 		return { post, board };
 	}
 
 	// ─── Waking agents ─────────────────────────────────────────────────────
 
-	async function deliver(from: string, to: string, body: string): Promise<string> {
+	async function deliver(from: string, to: string, body: string, sessionFiles?: readonly string[]): Promise<string> {
 		let session: Session | undefined;
 		try {
-			session = await omp.wake(to, wakeOrder());
+			session = await omp.wake(to, sessionFiles ?? wakeOrder());
 			if (!session) return "Not started";
 			const irc: IrcMessage = { id: randomUUID(), from, to, body, ts: Date.now() };
 			// Without a flag omp would also send the woken member's last words back as a private message. A relay
@@ -601,13 +589,14 @@ export function register(
 	async function announce({ n, from, to, text, unknown, retired }: Post, board: Board): Promise<string[]> {
 		const body = postBody({ n, from, text });
 		const targets = to.filter(name => name !== USER);
+		const files = targets.length > 0 ? wakeOrder() : [];
 		const outcomes = await Promise.all(
 			targets.map(async name => {
 				const member = board.members.find(known => known.name === name && known.retired === undefined);
 				const running = registry().get(name)?.status === "running";
 				const waiting = member && from !== USER && !running ? waitsFor(board, member) : [];
 				if (waiting.length > 0) return { name, how: "Not started", waiting };
-				const how = await deliver(from, name, body);
+				const how = await deliver(from, name, body, files);
 				return { name, how, waiting: [] };
 			}),
 		);
@@ -716,20 +705,25 @@ export function register(
 	/** Reminds the coordinator of a swarm in which nobody works or writes any more. */
 	async function monitor(): Promise<void> {
 		const ctx = mainCtx;
+		const path = currentPath();
 		const board = openBoard();
 		if (!ctx || !board || !activeJob(board) || lead.reminded || lead.stopped || !ctx.isIdle()) return;
 		if (ctx.getAsyncJobSnapshot()?.running.length) return;
 		const { quietMinutes } = (await readConfig(ctx.cwd)).values;
-		if (quietMinutes === 0) return;
+		if (quietMinutes === 0 || currentPath() !== path) return;
 		const quietSince = Date.now() - quietMinutes * 60_000;
 		if ((board.posts.at(-1)?.ts ?? board.openedAt) > quietSince) return;
-		const posted = new Set(board.posts.map(post => post.from));
 		const states = board.members.map(member => {
 			const waiting = waitsFor(board, member);
 			return {
 				member,
 				waiting,
-				state: memberState(member, registry().get(member.name)?.status, posted.has(member.name), waiting.length > 0),
+				state: memberState(
+					member,
+					registry().get(member.name)?.status,
+					hasPosted(board, member.name),
+					waiting.length > 0,
+				),
 			};
 		});
 		const names = (wanted: string) => states.filter(({ state }) => state === wanted).map(({ member }) => member.name);
@@ -750,7 +744,7 @@ export function register(
 			);
 		}
 		await monitorPost(
-			currentPath(),
+			path,
 			[
 				`@lead Everyone has been quiet for ${quietMinutes} minutes and the swarm is still open. Finish it, or wake whoever is missing.`,
 				...details,
@@ -772,7 +766,7 @@ export function register(
 		ruledSession = undefined;
 		previousSessionFile = undefined;
 		forgetLink();
-		rooms.clear();
+		forgetBoards();
 		Object.assign(lead, { stopped: false, sawWork: false, reminded: false });
 		await readConfig(ctx.cwd);
 		refresh();
@@ -929,7 +923,6 @@ export function register(
 		// The room remembers every session that links to it, so its agents can be found after a resume.
 		if (current && !roomSessions(oldBoard).includes(current)) {
 			append(oldBoard, { t: "session", ts: Date.now(), path: current });
-			rooms.delete(oldBoard);
 		}
 		refresh();
 		const loaded = load(oldBoard);
@@ -1013,14 +1006,15 @@ export function register(
 
 	pi.on("tool_call", (event, ctx) => {
 		if (ctx.agent.kind !== "main") return undefined;
+		if (event.toolName !== "eval" && event.toolName !== "task") return undefined;
+		const asked = event.input as Record<string, unknown>;
+		const code = event.toolName === "eval" && typeof asked.code === "string" ? asked.code : "";
+		// eval's agent() reserves the name before before_subagent_spawn runs, so blocking there
+		// would leave the member's name taken and the later task would be numbered Release-2.
+		if (event.toolName === "eval" && !/\b(?:agent|workpool)\s*\(/.test(code)) return undefined;
 		const board = openBoard();
 		if (!board) return undefined;
-		const asked = event.input as Record<string, unknown>;
 		if (event.toolName === "eval") {
-			// eval's agent() reserves the name before before_subagent_spawn runs, so blocking there
-			// would leave the member's name taken and the later task would be numbered Release-2.
-			const code = typeof asked.code === "string" ? asked.code : "";
-			if (!/\b(?:agent|workpool)\s*\(/.test(code)) return undefined;
 			for (const member of board.members) {
 				if (member.retired !== undefined || registry().get(member.name)) continue;
 				const waiting = waitsFor(board, member);
@@ -1031,7 +1025,6 @@ export function register(
 			}
 			return undefined;
 		}
-		if (event.toolName !== "task") return undefined;
 		const names = Array.isArray(asked.tasks)
 			? asked.tasks.map(item => (item as Record<string, unknown> | undefined)?.name)
 			: [asked.name];
@@ -1089,22 +1082,23 @@ export function register(
 	// ─── Tools ─────────────────────────────────────────────────────────────
 
 	/** Checks new members against the board, the session and the configuration; an empty `errors` means they can join. */
-	async function admit(asked: OpenMember[], board: Board | undefined, path: string, config: Config, cwd: string) {
-		const host = await hostFacts(cwd);
+	async function admit(asked: OpenMember[], board: Board | undefined, path: string, config: Config, host: HostFacts) {
 		const duties = Object.fromEntries(usableDuties(config.lists, host.agents));
 		const errors: string[] = [];
 		const notes: string[] = [];
 		const members: Member[] = [];
 
 		const taken = new Set([
-			...usedNames(path),
+			...roomFacts(path).names,
 			...registry()
 				.list()
 				.map(ref => ref.id.toLowerCase()),
 		]);
-		for (const file of roomSessions(path)) {
-			const transcripts = await readdir(file.replace(/\.jsonl$/, "")).catch(() => [] as string[]);
-			for (const name of transcripts) {
+		const transcripts = await Promise.all(
+			roomSessions(path).map(file => readdir(file.replace(/\.jsonl$/, "")).catch(() => [] as string[])),
+		);
+		for (const names of transcripts) {
+			for (const name of names) {
 				if (name.endsWith(".jsonl")) taken.add(name.slice(0, -6).toLowerCase());
 			}
 		}
@@ -1114,6 +1108,20 @@ export function register(
 		const memberNames = new Set([...(board?.members ?? []), ...asked].map(member => member.name.toLowerCase()));
 		const groups = new Set(active.map(member => member.group?.toLowerCase()));
 		const again: string[] = [];
+		const chatRoles = new Map<string, boolean>();
+		const rolesToCheck = new Set<string>();
+		for (const { name, duty: dutyName, agent: askedAgent, role: askedRole } of asked) {
+			if (activeByName.has(name.toLowerCase())) continue;
+			const duty = duties[dutyName];
+			const agent = askedAgent ?? duty?.agent ?? "";
+			const role = askedRole !== undefined ? bareRole(askedRole) : askedAgent !== undefined ? undefined : duty?.role;
+			if (role && !isTaggedAgent(agent)) rolesToCheck.add(role);
+		}
+		if (rolesToCheck.size > 0) {
+			const roles = [...rolesToCheck];
+			const checked = await Promise.all(roles.map(role => omp.isChatRole(role)));
+			for (let i = 0; i < roles.length; i++) chatRoles.set(roles[i], checked[i]);
+		}
 
 		for (const { name, group, checkedBy, after: askedAfter, ...rest } of asked) {
 			const key = name.toLowerCase();
@@ -1179,7 +1187,7 @@ export function register(
 			}
 			if (role && isTaggedAgent(agent)) {
 				errors.push(`${name}: ${agent} already is a model the user picked; leave out role.`);
-			} else if (role && !(await omp.isChatRole(role))) {
+			} else if (role && !chatRoles.get(role)) {
 				errors.push(`${name}: @${role} is not a chat role; no member can run on it.`);
 			} else if (role && !pi.pi.settings.getModelRoles()[role]) {
 				notes.push(`@${role} is not configured: ${name} runs on the default model of agent "${agent}".`);
@@ -1235,16 +1243,18 @@ export function register(
 			if (ctx.agent.kind !== "main") throw new Error("Only the coordinator can open a swarm.");
 			const path = currentPath();
 			const existing = load(path);
-			const config = await readConfig(ctx.cwd);
-			const { members, errors, notes, host, again } = await admit(asked, existing, path, config, ctx.cwd);
+			const [config, host] = await Promise.all([readConfig(ctx.cwd), hostFacts(ctx.cwd)]);
+			const { members, errors, notes, again } = await admit(asked, existing, path, config, host);
 			if (errors.length > 0) throw new Error(`Nothing was written:\n${errors.map(line => `- ${line}`).join("\n")}`);
-			openRoom(path);
-			const board = openBoard();
-
 			const ts = Date.now();
-			if (!board || !activeJob(board)) append(path, { t: "job", ts, title, task });
+			const entries: Entry[] = [];
+			// Read again after the awaits above: another open, or a room turned off meanwhile, changes what to write.
+			const current = load(path);
+			if (!current) entries.push({ t: "open", ts, title: "Room", task: "" });
+			else if (current.closed) entries.push({ t: "room", ts, on: true });
+			if (!current || !activeJob(current)) entries.push({ t: "job", ts, title, task });
 			// All members first: a brief mentions members that come later in the list.
-			for (const member of members) append(path, { t: "member", ts, ...member });
+			for (const member of members) entries.push({ t: "member", ts, ...member });
 			const waiters = new Map<string, string[]>();
 			for (const member of members) {
 				for (const target of member.after ?? []) {
@@ -1266,9 +1276,10 @@ export function register(
 					);
 				}
 				const uid = randomUUID();
-				append(path, { t: "post", ts: Date.now(), uid, from: LEAD, text: lines.join("\n") });
+				entries.push({ t: "post", ts: Date.now(), uid, from: LEAD, text: lines.join("\n") });
 				briefUids.set(name, uid);
 			}
+			appendAll(path, entries);
 			const openedBoard = load(path);
 			const last = openedBoard?.posts.length ?? 0;
 			const first = last - members.length + 1;
@@ -1277,6 +1288,7 @@ export function register(
 			const unstartedAgain: string[] = [];
 			const failedAgain: string[] = [];
 			const waitingAgain: { name: string; waits: string[]; exists: boolean }[] = [];
+			const toWake: { name: string; post: Post }[] = [];
 			for (const name of again) {
 				const member = openedBoard?.members.find(known => known.name === name);
 				if (!openedBoard || !member) continue;
@@ -1285,9 +1297,18 @@ export function register(
 					waitingAgain.push({ name, waits, exists: registry().get(name) !== undefined });
 					continue;
 				}
-				const post = openedBoard.posts.find(known => known.uid === briefUids.get(name));
+				const uid = briefUids.get(name);
+				const post = uid && postByUid(openedBoard, uid);
 				if (!post) continue;
-				const how = await deliver(LEAD, name, postBody(post));
+				toWake.push({ name, post });
+			}
+			const files = toWake.length > 0 ? wakeOrder() : [];
+			const hows = await Promise.all(
+				toWake.map(({ name, post }) => deliver(LEAD, name, postBody(post), files)),
+			);
+			for (let i = 0; i < toWake.length; i++) {
+				const name = toWake[i].name;
+				const how = hows[i];
 				if (how === "Woken" || how === "Working already") wokenAgain.push(name);
 				else if (how === "Not started") unstartedAgain.push(name);
 				else failedAgain.push(`${how}: ${name}.`);
@@ -1302,13 +1323,29 @@ export function register(
 					existingWaiters.set(target, list);
 				}
 			}
-			for (const [target, list] of existingWaiters) {
-				const { post, board: after } = writePost(
-					path,
-					LEAD,
-					`@${target} ${list.join(", ")} ${list.length === 1 ? "waits" : "wait"} for you. Mention it as soon as what it needs is ready, not before: that starts it.`,
-				);
-				await announce(post, after);
+			if (existingWaiters.size > 0) {
+				const uids: string[] = [];
+				const notices: Entry[] = [];
+				for (const [target, list] of existingWaiters) {
+					const uid = randomUUID();
+					uids.push(uid);
+					notices.push({
+						t: "post",
+						ts: Date.now(),
+						uid,
+						from: LEAD,
+						text: `@${target} ${list.join(", ")} ${list.length === 1 ? "waits" : "wait"} for you. Mention it as soon as what it needs is ready, not before: that starts it.`,
+					});
+				}
+				appendAll(path, notices);
+				const after = load(path);
+				if (!after) throw new Error("The post could not be read back from the board.");
+				const posts = uids.map(uid => {
+					const post = postByUid(after, uid);
+					if (!post) throw new Error("The post could not be read back from the board.");
+					return post;
+				});
+				await Promise.all(posts.map(post => announce(post, after)));
 			}
 			Object.assign(lead, { stopped: false, reminded: false });
 			refresh();
@@ -1395,14 +1432,33 @@ export function register(
 				throw new Error("Post too long: put details in a file and post its path.");
 			}
 			const { post, board } = writePost(path, from, text);
+			const startable: BoardMember[] = [];
 			for (const member of board.members) {
 				if (member.retired !== undefined || registry().get(member.name)) continue;
 				if (waitsFor(board, member, post.n - 1).length === 0) continue;
 				if (waitsFor(board, member, post.n).length > 0) continue;
-				await monitorPost(
+				startable.push(member);
+			}
+			if (startable.length > 0) {
+				const ts = Date.now();
+				const uids = startable.map(() => randomUUID());
+				appendAll(
 					path,
-					`@lead ${member.name} can start: everyone it waits for has handed over. Spawn it now with task (agent ${member.agent}).`,
+					startable.map((member, i) => ({
+						t: "post" as const,
+						ts,
+						uid: uids[i],
+						from: MONITOR,
+						text: `@lead ${member.name} can start: everyone it waits for has handed over. Spawn it now with task (agent ${member.agent}).`,
+					})),
 				);
+				const after = load(path);
+				if (!after) throw new Error("The post could not be read back from the board.");
+				for (const uid of uids) {
+					const notice = postByUid(after, uid);
+					if (!notice) throw new Error("The post could not be read back from the board.");
+					await announce(notice, after);
+				}
 			}
 			const pair = pingPong(board.posts, pingPongLimit);
 			let outcome: string[];
@@ -1452,41 +1508,83 @@ export function register(
 			const me = author(ctx, board);
 			if (!board) throw new Error("No open swarm.");
 			const writer = from?.replace(/^@/, "").toLowerCase();
-			const read = board.reads[me];
+			const read = Object.hasOwn(board.reads, me) ? board.reads[me] : undefined;
 			const after = since ?? (from === undefined ? (read ?? 0) : 0);
 			const moved = since === undefined && from === undefined;
-			const wanted = moved
-				? unreadPosts(board, me)
-				: board.posts.filter(
-						post =>
-							post.n > after &&
-							(writer === undefined ||
-								post.from.toLowerCase() === (writer === "lead" ? LEAD.toLowerCase() : writer)),
-					);
-
 			const { readMaxChars } = (await readConfig(ctx.cwd)).values;
 			const shown: string[] = [];
 			let size = 0;
-			for (const post of wanted) {
-				const block = `#${post.n} ${handle(post.from)}${post.to.length > 0 ? ` → ${post.to.map(handle).join(", ")}` : ""}\n${post.text}`;
-				if (shown.length > 0 && size + block.length > readMaxChars) break;
-				shown.push(block);
-				size += block.length;
+			let first: number | undefined;
+			let last = 0;
+			let total: number;
+			const blockOf = (post: Post) =>
+				`#${post.n} ${handle(post.from)}${post.to.length > 0 ? ` → ${post.to.map(handle).join(", ")}` : ""}\n${post.text}`;
+			if (moved) {
+				const member = board.members.findLast(known => known.name === me);
+				const start = Math.max(0, Math.floor(read ?? member?.since ?? 0));
+				total = unreadCount(board, me);
+				for (let i = start; i < board.posts.length; i++) {
+					const post = board.posts[i];
+					if (post.from === me) continue;
+					const block = blockOf(post);
+					if (shown.length > 0 && size + block.length > readMaxChars) break;
+					if (shown.length === 0) first = post.n;
+					shown.push(block);
+					size += block.length;
+					last = post.n;
+				}
+				if (last > (read ?? 0)) append(path, { t: "read", ts: Date.now(), name: me, n: last });
+			} else {
+				const writerName = writer === "lead" ? LEAD.toLowerCase() : writer;
+				const wanted: Post[] = [];
+				const start = Math.max(0, Math.min(board.posts.length, Math.floor(after)));
+				for (let i = start; i < board.posts.length; i++) {
+					const post = board.posts[i];
+					if (post.n <= after) continue;
+					if (writerName !== undefined && post.from.toLowerCase() !== writerName) continue;
+					wanted.push(post);
+				}
+				total = wanted.length;
+				for (const post of wanted) {
+					const block = blockOf(post);
+					if (shown.length > 0 && size + block.length > readMaxChars) break;
+					if (shown.length === 0) first = post.n;
+					shown.push(block);
+					size += block.length;
+					last = post.n;
+				}
 			}
-			const left = wanted.length - shown.length;
-			const last = wanted[shown.length - 1]?.n ?? 0;
-			if (moved && last > (read ?? 0)) {
-				append(path, { t: "read", ts: Date.now(), name: me, n: last });
-			}
+			const left = total - shown.length;
 
 			const lines: string[] = [];
-			const brief = board.posts.findLast(post => post.from === LEAD && post.text.startsWith(`@${me} You own:`));
-			if (brief && brief.n > (read ?? 0) && brief.n > last) {
-				lines.push(`Your assignment, #${brief.n}:\n${brief.text}`);
+			const floor = Math.max(read ?? 0, last);
+			let brief: Post | undefined;
+			if (MENTION_NAME.test(me)) {
+				// A brief starts with `@me `, so `namesIn` sees `me` and the handover index holds its number.
+				const list = handoversTo(board, LEAD, me);
+				for (let i = list.length - 1; i >= 0; i--) {
+					const n = list[i];
+					if (n <= floor) break;
+					const post = board.posts[n - 1];
+					if (post.text.startsWith(`@${me} You own:`)) {
+						brief = post;
+						break;
+					}
+				}
+			} else {
+				// A name with `.` or letters outside ASCII never matches `namesIn`; scan as before.
+				for (let i = board.posts.length - 1; i >= 0; i--) {
+					const post = board.posts[i];
+					if (post.n <= floor) break;
+					if (post.from === LEAD && post.text.startsWith(`@${me} You own:`)) {
+						brief = post;
+						break;
+					}
+				}
 			}
+			if (brief) lines.push(`Your assignment, #${brief.n}:\n${brief.text}`);
 			lines.push(...(shown.length > 0 ? shown : ["No unread posts."]));
 			if (left > 0) lines.push(`${left} more post(s): call swarm_read again${moved ? "" : ` with since: ${last}`}.`);
-			const posted = new Set(board.posts.map(post => post.from));
 			const members = board.members.map(member => {
 				const about = [
 					member.duty,
@@ -1498,7 +1596,7 @@ export function register(
 				const state = memberState(
 					member,
 					registry().get(member.name)?.status,
-					posted.has(member.name),
+					hasPosted(board, member.name),
 					waiting.length > 0,
 				);
 				const label = state === "waiting" ? `waiting for ${waiting.join(", ")}` : state;
@@ -1506,7 +1604,7 @@ export function register(
 			});
 			const details: ReadDetails = {
 				count: shown.length,
-				first: shown.length > 0 ? wanted[0].n : undefined,
+				first,
 				last: shown.length > 0 ? last : undefined,
 				left,
 			};
@@ -1558,8 +1656,9 @@ export function register(
 			}
 
 			const ts = Date.now();
-			for (const { name, reason } of members) append(path, { t: "retire", ts, name, reason });
-			if (finish) append(path, { t: "done", ts, score, why });
+			const closing: Entry[] = members.map(({ name, reason }) => ({ t: "retire", ts, name, reason }));
+			if (finish) closing.push({ t: "done", ts, score, why });
+			appendAll(path, closing);
 			stopJobs(
 				ctx,
 				members.map(({ name }) => name),
@@ -1569,21 +1668,27 @@ export function register(
 			if (!finish && !board.closed && members.length > 0) {
 				const after = load(path);
 				if (after) {
-					for (const member of after.members) {
-						if (member.retired !== undefined) continue;
-						if (waitsFor(board, member).length === 0 || waitsFor(after, member).length > 0) continue;
-						if (registry().get(member.name)) {
-							const how = await deliver(
-								LEAD,
-								member.name,
-								"Everyone you waited for has handed over. Start your work.",
-							);
-							if (how === "Woken" || how === "Working already") lines.push(`Woken: ${member.name}.`);
-							else if (how === "Not started") lines.push(`Can start now: ${member.name}. Spawn it with task.`);
-							else lines.push(`${how}: ${member.name}.`);
-						} else {
-							lines.push(`Can start now: ${member.name}. Spawn it with task.`);
-						}
+					const ready = after.members.filter(
+						member =>
+							member.retired === undefined &&
+							waitsFor(board, member).length > 0 &&
+							waitsFor(after, member).length === 0,
+					);
+					const files = ready.length > 0 ? wakeOrder() : [];
+					const hows = await Promise.all(
+						ready.map(member =>
+							registry().get(member.name)
+								? deliver(LEAD, member.name, "Everyone you waited for has handed over. Start your work.", files)
+								: Promise.resolve(undefined),
+						),
+					);
+					for (let i = 0; i < ready.length; i++) {
+						const name = ready[i].name;
+						const how = hows[i];
+						if (how === undefined) lines.push(`Can start now: ${name}. Spawn it with task.`);
+						else if (how === "Woken" || how === "Working already") lines.push(`Woken: ${name}.`);
+						else if (how === "Not started") lines.push(`Can start now: ${name}. Spawn it with task.`);
+						else lines.push(`${how}: ${name}.`);
 					}
 				}
 			}

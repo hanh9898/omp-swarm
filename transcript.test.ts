@@ -58,4 +58,45 @@ describe("chatMarkdown", () => {
 		]);
 		expect(text).toBe("> do it\n\nDone.\n\n- `bash` Running tests\n\n- ✗ `bash` failed");
 	});
+
+	test("draws a message again when its content changes, and the last one as it is written", () => {
+		const first = { role: "user", content: "one" };
+		const last = { role: "assistant", content: "two" };
+		const messages = [first, last];
+		expect(chatMarkdown(messages)).toBe("> one\n\ntwo");
+		first.content = "changed";
+		last.content = "three";
+		expect(chatMarkdown(messages)).toBe("> changed\n\nthree");
+	});
+
+	test("draws a message again when a block of its content is replaced, or its error flag changes", () => {
+		const blocks = [{ type: "text", text: "alpha" }];
+		const said = { role: "user", content: blocks };
+		const after = { role: "assistant", content: "z" };
+		expect(chatMarkdown([said, after])).toBe("> alpha\n\nz");
+		blocks[0] = { type: "text", text: "beta" };
+		expect(chatMarkdown([said, after])).toBe("> beta\n\nz");
+		const failed = { role: "toolResult", toolName: "bash", isError: false, content: "oops" };
+		expect(chatMarkdown([failed, after])).toBe("z");
+		failed.isError = true;
+		expect(chatMarkdown([failed, after])).toBe("- ✗ `bash` oops\n\nz");
+	});
+
+	test("does not read an earlier message's blocks again", () => {
+		let reads = 0;
+		const block = {
+			type: "text",
+			get text(): string {
+				reads++;
+				return "hello";
+			},
+		};
+		const first = { role: "user", content: [block] };
+		const last = { role: "assistant", content: "bye" };
+		expect(chatMarkdown([first, last])).toBe("> hello\n\nbye");
+		const afterFirst = reads;
+		expect(afterFirst).toBeGreaterThan(0);
+		expect(chatMarkdown([first, last])).toBe("> hello\n\nbye");
+		expect(reads).toBe(afterFirst);
+	});
 });

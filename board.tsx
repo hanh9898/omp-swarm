@@ -27,15 +27,18 @@ import { HELP } from "./help";
 import {
 	activeJob,
 	type Board,
-	BoardFile,
 	type BoardMember,
+	hasPosted,
 	type Job,
+	lastPostOf,
 	LEAD,
+	load,
 	type MemberState,
 	memberState,
 	mentionGraph,
 	type Post,
-	unreadPosts,
+	postByUid,
+	unreadCount,
 	USER,
 	waitsFor,
 } from "./store";
@@ -115,20 +118,18 @@ export function createFeed(source: { path(): string; agent(id: string): AgentRef
 	const now = signal(0);
 	const states = computed(() => {
 		const known = board();
-		const posted = new Set(known?.posts.map(({ from }) => from));
 		return new Map(
 			known?.members.map(member => [
 				member.name,
 				memberState(
 					member,
 					agents()[member.name]?.status,
-					posted.has(member.name),
+					hasPosted(known, member.name),
 					waitsFor(known, member).length > 0,
 				),
 			]),
 		);
 	});
-	let file: BoardFile | undefined;
 	return {
 		board,
 		agents,
@@ -138,14 +139,8 @@ export function createFeed(source: { path(): string; agent(id: string): AgentRef
 		agent: source.agent,
 		refresh() {
 			now.set(Math.floor(Date.now() / CLOCK_MS) * CLOCK_MS);
-			const path = source.path();
-			if (file?.path !== path) {
-				file = new BoardFile(path);
-				board.set(file.refresh());
-			} else {
-				const next = file.refresh();
-				if (next) board.set(next);
-			}
+			const next = load(source.path());
+			if (next !== board()) board.set(next);
 			const known: Record<string, AgentNow> = {};
 			for (const id of [LEAD, ...(board()?.members ?? []).map(member => member.name)]) {
 				const ref = source.agent(id);
@@ -313,21 +308,36 @@ const graphemes = new Intl.Segmenter();
 const withoutLast = (text: string): string => text.slice(0, [...graphemes.segment(text)].at(-1)?.index ?? 0);
 
 /** Rows of a list too long for a terminal, whose lists do not scroll: those in view around the chosen one. */
-function rowsInView(heights: number[], chosen: number, rows: number, from: number) {
-	const tops: number[] = [];
+function rowsInView(
+	items: readonly string[],
+	base: number,
+	heights: ReadonlyMap<string, number> | undefined,
+	chosen: number,
+	rows: number,
+	from: number,
+) {
+	const heightAt = (i: number): number => heights?.get(items[i]) ?? base;
 	let total = 0;
-	for (const height of heights) {
-		tops.push(total);
-		total += height;
-	}
-	if (total <= rows) return { start: 0, end: heights.length, top: 0 };
+	for (let i = 0; i < items.length; i++) total += heightAt(i);
+	if (total <= rows) return { start: 0, end: items.length, top: 0 };
 	const at = Math.max(0, chosen);
+	let atTop = 0;
+	for (let i = 0; i < at; i++) atTop += heightAt(i);
 	// First so that its last row shows, then its first.
-	const below = scrollWindow(total, tops[at] + heights[at] - 1, rows, from).start;
-	const top = scrollWindow(total, tops[at], rows, below).start;
-	const start = tops.findIndex(row => row >= top);
+	const below = scrollWindow(total, atTop + heightAt(at) - 1, rows, from).start;
+	const top = scrollWindow(total, atTop, rows, below).start;
+	let start = 0;
+	let prefix = 0;
+	while (start < items.length && prefix < top) {
+		prefix += heightAt(start);
+		start++;
+	}
 	let end = start + 1;
-	for (let used = heights[start]; end < heights.length && used + heights[end] <= rows; end++) used += heights[end];
+	let used = heightAt(start);
+	while (end < items.length && used + heightAt(end) <= rows) {
+		used += heightAt(end);
+		end++;
+	}
 	return { start, end, top };
 }
 
@@ -408,8 +418,6 @@ function screen(
 
 	// ─── What is shown ─────────────────────────────────────────────────────
 
-	const byUid = computed(() => new Map(board().posts.map(known => [known.uid, known])));
-	const lastPosts = computed(() => new Map(board().posts.map(known => [known.from, known])));
 	/** The member of that name who is in the room, else the last one who was. */
 	const memberOf = (name: string): BoardMember | undefined =>
 		board().members.findLast(known => known.name === name);
@@ -418,7 +426,7 @@ function screen(
 	const doing = (name: string): string => {
 		const known = memberOf(name);
 		const now = feed.agents()[name];
-		const last = lastPosts().get(name);
+		const last = lastPostOf(board(), name);
 		return stateLine({
 			state: known ? stateOf(known) : now?.status === "running" ? "active" : "standing by",
 			activity: now?.activity,
@@ -429,13 +437,26 @@ function screen(
 		});
 	};
 	const matches = (text: string): boolean => text.toLowerCase().includes(query().toLowerCase());
+	/** A post's searchable text, lowercased once for as long as the post object is unchanged. */
+	const searchText = new WeakMap<Post, string>();
+	const haystack = (post: Post): string => {
+		let text = searchText.get(post);
+		if (text === undefined) {
+			text = `${shownName(post.from)} ${post.text}`.toLowerCase();
+			searchText.set(post, text);
+		}
+		return text;
+	};
 
 	const posts = computed(() => {
 		const only = filter();
-		return board().posts.filter(
-			({ from, to, text }) =>
-				(only === undefined || from === only || to.includes(only)) && matches(`${shownName(from)} ${text}`),
-		);
+		const wanted = query().toLowerCase();
+		const all = board().posts;
+		if (only === undefined && wanted === "") return all;
+		return all.filter(post => {
+			if (only !== undefined && post.from !== only && !post.to.includes(only)) return false;
+			return wanted === "" || haystack(post).includes(wanted);
+		});
 	});
 	/** Whether the posts are all there: the ends and starts of jobs show only between those. */
 	const unfiltered = (): boolean => filter() === undefined && query() === "";
@@ -457,23 +478,33 @@ function screen(
 	const chosenRow = computed((): string | undefined => {
 		const shown = rows();
 		const chosen = row();
-		return !follow() && chosen !== undefined && shown.includes(chosen) ? chosen : shown.at(-1);
+		return !follow() && chosen !== undefined && shown.lastIndexOf(chosen) !== -1 ? chosen : shown.at(-1);
 	});
-	const chosenPost = computed((): Post | undefined => byUid().get(chosenRow() ?? ""));
+	const chosenPost = computed((): Post | undefined => postByUid(board(), chosenRow() ?? ""));
 	/** The titles of later jobs, by the post they start with. */
-	const jobStarts = computed(() => {
-		const starts = new Map<string, string>();
-		if (!unfiltered()) return starts;
-		for (const { from, title } of board().jobs.slice(1)) {
-			const first = board().posts[from];
-			if (first) starts.set(first.uid, title);
-		}
-		return starts;
-	});
-	/** The first post that came while the user was away. */
-	const firstNew = computed(() =>
-		seen > 0 ? posts().find(({ n, from }) => n > seen && from !== USER)?.uid : undefined,
+	const jobStarts = computed(
+		() => {
+			const starts = new Map<string, string>();
+			if (!unfiltered()) return starts;
+			for (const { from, title } of board().jobs.slice(1)) {
+				const first = board().posts[from];
+				if (first) starts.set(first.uid, title);
+			}
+			return starts;
+		},
+		{ equals: (a, b) => Bun.deepEquals(a, b) },
 	);
+	/** The first post that came while the user was away. */
+	const firstNew = computed(() => {
+		if (seen <= 0) return undefined;
+		const list = posts();
+		const start = unfiltered() ? Math.min(seen, list.length) : 0;
+		for (let i = start; i < list.length; i++) {
+			const post = list[i];
+			if (post.n > seen && post.from !== USER) return post.uid;
+		}
+		return undefined;
+	});
 	/** The room has no posts yet; its column explains what to do. */
 	const untouched = computed(() => unfiltered() && rows().length === 0);
 
@@ -512,7 +543,7 @@ function screen(
 	}
 	function movePost(by: number): void {
 		const shown = rows();
-		const next = Math.max(0, Math.min(shown.length - 1, shown.indexOf(chosenRow() ?? "") + by));
+		const next = Math.max(0, Math.min(shown.length - 1, shown.lastIndexOf(chosenRow() ?? "") + by));
 		chooseRow(shown[next], follow() && next === shown.length - 1);
 	}
 	function chooseMember(name: string): void {
@@ -773,30 +804,63 @@ function screen(
 		id: string;
 		items: Accessor<string[]>;
 		chosen: Accessor<string | undefined>;
-		height?: (item: string) => number;
+		/** A stable key for a row: a changed key builds that row again, an unchanged one reuses it. */
+		rowKey?: (item: string) => string;
+		/** Height of the rows not listed in `heights`. */
+		height?: number;
+		/** Heights that differ from `height`, by item. */
+		heights?: Accessor<ReadonlyMap<string, number>>;
 		empty: string;
 		onChoose(item: string): void;
 		children: (item: string) => JSXNode;
 	}): JSXNode {
 		let top = 0;
-		const inView = computed(() => {
+		const listed = computed(() => {
 			const items = props.items();
-			const heights = items.map(props.height ?? (() => 1));
-			const view = rowsInView(heights, items.indexOf(props.chosen() ?? ""), listRows(), top);
-			top = view.top;
-			return items.slice(view.start, view.end);
+			if (!props.rowKey) return { items, keys: items, byKey: undefined as ReadonlyMap<string, string> | undefined };
+			const byKey = new Map<string, string>();
+			const keys = items.map(item => {
+				const key = props.rowKey!(item);
+				byKey.set(key, item);
+				return key;
+			});
+			return { items, keys, byKey };
 		});
+		/** A terminal draws only the rows in view, so only those need keys. */
+		const shown = computed(() => {
+			if (native) return listed();
+			const items = props.items();
+			const view = rowsInView(
+				items,
+				props.height ?? 1,
+				props.heights?.(),
+				items.indexOf(props.chosen() ?? ""),
+				listRows(),
+				top,
+			);
+			top = view.top;
+			const slice = items.slice(view.start, view.end);
+			if (!props.rowKey) return { items: slice, keys: slice, byKey: undefined as ReadonlyMap<string, string> | undefined };
+			const byKey = new Map<string, string>();
+			const keys = slice.map(item => {
+				const key = props.rowKey!(item);
+				byKey.set(key, item);
+				return key;
+			});
+			return { items: slice, keys, byKey };
+		});
+		const itemOf = (key: string): string => shown().byKey?.get(key) ?? key;
 		return (
 			<list
 				key={props.id}
 				selected={() => props.chosen() ?? null}
 				empty={props.empty}
 				actions={{ click: "select" }}
-				onSelect={props.onChoose}
+				onSelect={item => props.onChoose(itemOf(item))}
 				{...fill}
 				{...(native ? { max: () => ({ lines: listRows() }) } : {})}
 			>
-				<For each={native ? props.items : inView}>{props.children}</For>
+				<For each={() => shown().keys}>{key => props.children(itemOf(key))}</For>
 			</list>
 		);
 	}
@@ -899,7 +963,7 @@ function screen(
 					{ t: ` ${known()?.duty ?? "coordinator"}`, s: "dim" },
 				]}
 				right={() => {
-					const unread = retired() || board().closed ? 0 : unreadPosts(board(), name).length;
+					const unread = retired() || board().closed ? 0 : unreadCount(board(), name);
 					return [{ t: [props.more?.(), unread > 0 && `${unread} unread`].filter(Boolean).join(" · "), s: "dim" }];
 				}}
 				second={() => {
@@ -920,7 +984,7 @@ function screen(
 					id="names"
 					items={roster}
 					chosen={chosenMember}
-					height={() => 2}
+					height={2}
 					empty="No members"
 					onChoose={name => {
 						pane.set("roster");
@@ -933,16 +997,28 @@ function screen(
 		);
 	}
 
-	/** The whole text of a row; neither a post nor the end of a job changes once it is written. */
+	/** The whole text of a row: a job's verdict, or a post's text. */
 	function textOf(id: string): string {
 		const job = jobOf(id);
-		return job ? jobText(job) : (byUid().get(id)?.text ?? "");
+		return job ? jobText(job) : (postByUid(board(), id)?.text ?? "");
 	}
 
 	function Posts(): JSXNode {
 		/** An opened post never pushes itself out of view: its first line shows, and up to two rules above it. */
 		const bodyLimit = () => Math.max(1, listRows() - 3);
-		const heights = new Map<string, number>();
+		const measured = new Map<string, { key: string; inner: number; height: number }>();
+		/** One key per post object, so a changed post builds a new row and unchanged ones keep theirs. */
+		const rowKeys = new WeakMap<Post, string>();
+		let nextRevision = 0;
+		const rowKey = (id: string): string => {
+			const job = jobOf(id);
+			if (job) return `${id}\u0000${JSON.stringify(job)}`;
+			const post = postByUid(board(), id);
+			if (!post) return `${id}\u0000?`;
+			let key = rowKeys.get(post);
+			if (key === undefined) rowKeys.set(post, (key = `${id}\u0000${++nextRevision}`));
+			return key;
+		};
 		/** Rows of an opened text. Measured apart from the row itself, which may not be drawn yet. */
 		const bodyHeight = (id: string): number => {
 			const { columns } = ui.size();
@@ -952,16 +1028,24 @@ function screen(
 			const width = wide() ? Math.floor(free / shares) : free;
 			// A list indents its rows by two cells.
 			const inner = Math.max(1, width - 2);
-			const key = `${inner}:${id}`;
-			let height = heights.get(key);
-			if (height === undefined) {
-				const text = (<md text={textOf(id)} />) as UiNode;
-				height = renderBlock(text, inner, { theme: currentTheme() }).rows.length;
-				heights.set(key, height);
-			}
+			const key = rowKey(id);
+			const cached = measured.get(id);
+			if (cached && cached.key === key && cached.inner === inner) return Math.min(bodyLimit(), cached.height);
+			const text = (<md text={textOf(id)} />) as UiNode;
+			const height = renderBlock(text, inner, { theme: currentTheme() }).rows.length;
+			measured.set(id, { key, inner, height });
 			return Math.min(bodyLimit(), height);
 		};
-		const rulesAbove = (id: string): number => (jobStarts().has(id) ? 1 : 0) + (firstNew() === id ? 1 : 0);
+		/** Rows that are taller than the usual two: an opened post, a job start, or the first new post. */
+		const rowHeights = computed(() => {
+			const map = new Map<string, number>();
+			const rules = (id: string): number => (jobStarts().has(id) ? 1 : 0) + (firstNew() === id ? 1 : 0);
+			for (const id of expanded()) map.set(id, 1 + rules(id) + bodyHeight(id));
+			for (const id of jobStarts().keys()) if (!map.has(id)) map.set(id, 2 + rules(id));
+			const fresh = firstNew();
+			if (fresh !== undefined && !map.has(fresh)) map.set(fresh, 2 + rules(fresh));
+			return map;
+		});
 		const heading = () => {
 			const only = filter();
 			const about = [`Posts ${posts().length}`, only && `with ${shownName(only)}`, query() && `matching "${query()}"`];
@@ -974,7 +1058,9 @@ function screen(
 					id="list"
 					items={rows}
 					chosen={chosenRow}
-					height={id => 1 + rulesAbove(id) + (expanded().has(id) ? bodyHeight(id) : 1)}
+					rowKey={rowKey}
+					height={2}
+					heights={rowHeights}
 					empty="No posts"
 					onChoose={id => {
 						pane.set("posts");
@@ -982,10 +1068,13 @@ function screen(
 					}}
 				>
 					{id => {
-						const known = byUid().get(id);
+						const known = postByUid(board(), id);
 						const job = jobOf(id);
 						if (!known && !job) return null;
-						const body = (<md text={textOf(id)} />) as UiNode;
+						const isChosen = computed(() => chosenRow() === id);
+						const ts = known?.ts ?? job?.done?.ts ?? 0;
+						const age = computed(() => ago(feed.now() - ts));
+						const text = known ? known.text : job ? jobText(job) : "";
 						const forUser = known?.to.includes(USER);
 						const first: Span[] = known
 							? [
@@ -1001,10 +1090,10 @@ function screen(
 							<TwoLines
 								id={id}
 								reveal={() =>
-									chosenRow() === id ? { at: expanded().has(id) ? "start" : "nearest", n: moves() } : undefined
+									isChosen() ? { at: expanded().has(id) ? "start" : "nearest", n: moves() } : undefined
 								}
 								first={() => first}
-								right={() => [{ t: ago(feed.now() - (known?.ts ?? job?.done?.ts ?? 0)), s: "dim" }]}
+								right={() => [{ t: age(), s: "dim" }]}
 								second={() => (expanded().has(id) ? undefined : [{ t: second || " ", s: "muted" }])}
 							/>,
 							() =>
@@ -1013,12 +1102,13 @@ function screen(
 									<row gap="sm">
 										<spacer size="none" />
 										<col grow={1} basis={0} min={{ w: 0 }}>
-											{body}
+											<md text={text} />
 										</col>
 									</row>
 								) : (
 									<canvas
 										paint={width => {
+											const body = (<md text={text} />) as UiNode;
 											const rows = renderBlock(body, width, { theme: currentTheme() }).rows;
 											if (rows.length <= bodyLimit()) return rows;
 											return [...rows.slice(0, bodyLimit() - 1), "…"];
@@ -1058,6 +1148,11 @@ function screen(
 	}
 
 	function People(): JSXNode {
+		const heights = computed(() => {
+			const map = new Map<string, number>();
+			for (const line of people()) if (line.startsWith("#")) map.set(line, 1);
+			return map;
+		});
 		return (
 			<col key="people" {...column}>
 				{title(() => `Members ${board().members.length}${query() ? ` · matching "${query()}"` : ""}`, "roster")}
@@ -1065,7 +1160,8 @@ function screen(
 					id="agents"
 					items={people}
 					chosen={chosenMember}
-					height={line => (line.startsWith("#") ? 1 : 2)}
+					height={2}
+					heights={heights}
 					empty="Nobody matches"
 					onChoose={name => {
 						pane.set("roster");
@@ -1111,13 +1207,14 @@ function screen(
 
 	function Graph(): JSXNode {
 		const count = () => step() ?? board().posts.length;
-		const chart = () => mentionGraph(board().members, board().posts.slice(0, count()));
+		const chart = computed(() => mentionGraph(board().members, board().posts.slice(0, count())));
+		const chartText = computed(() => `\`\`\`mermaid\n${chart()}\n\`\`\``);
 		const heading = () =>
 			`Who mentions whom · up to post ${count()} of ${board().posts.length}${step() === undefined ? " · live" : ""}`;
 		return (
 			<col key="graph" {...column}>
 				{title(heading, "roster")}
-				<ScrollText id="chart" text={() => `\`\`\`mermaid\n${chart()}\n\`\`\``} />
+				<ScrollText id="chart" text={chartText} />
 			</col>
 		);
 	}

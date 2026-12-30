@@ -1,6 +1,16 @@
 import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
-import { mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import {
+	appendFileSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	truncateSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultsText, loadConfig, mergeLists } from "./config";
@@ -46,6 +56,22 @@ describe("unreadPosts", () => {
 		expect(store.unreadPosts(board!, "A").map(({ n }) => n)).toEqual([2]);
 		expect(store.unreadPosts(board!, "B").map(({ n }) => n)).toEqual([1, 3]);
 		expect(store.unreadPosts(board!, "C").map(({ n }) => n)).toEqual([1, 2, 3]);
+	});
+
+	test("a reader named constructor keeps its own read mark", () => {
+		const board = store.fold(
+			lines(
+				open(),
+				post("Main", "one"),
+				post("Main", "two"),
+				post("Main", "three"),
+				{ t: "read", ts: 2, name: "constructor", n: 2 },
+				{ t: "read", ts: 3, name: "constructor", n: 1 },
+			),
+		)!;
+		expect(Object.getOwnPropertyDescriptor(board.reads, "constructor")?.value).toBe(2);
+		expect(store.unreadPosts(board, "constructor").map(({ n }) => n)).toEqual([3]);
+		expect(store.unreadCount(board, "constructor")).toBe(1);
 	});
 });
 
@@ -332,6 +358,618 @@ describe("BoardFile", () => {
 	});
 });
 
+describe("load and appendAll", () => {
+	test("appendAll with no entries does nothing", () => {
+		const path = join(freshDir(), "missing", "board.jsonl");
+		store.appendAll(path, []);
+		expect(fs.existsSync(path)).toBe(false);
+	});
+
+	test("load returns the same board while the file is unchanged, without opening it", () => {
+		const path = join(freshDir(), "board.jsonl");
+		store.appendAll(path, [open(), post("A", "one"), post("B", "two")]);
+		store.forgetBoards();
+		const first = store.load(path);
+		expect(first?.posts).toHaveLength(2);
+		const openSpy = spyOn(fs, "openSync");
+		const readSpy = spyOn(fs, "readSync");
+		const readFileSpy = spyOn(fs, "readFileSync");
+		const statSpy = spyOn(fs, "statSync");
+		try {
+			for (let i = 0; i < 100; i++) expect(store.load(path)).toBe(first);
+			expect(openSpy.mock.calls.filter(call => String(call[0]) === path)).toHaveLength(0);
+			expect(readSpy).not.toHaveBeenCalled();
+			expect(readFileSpy.mock.calls.filter(call => String(call[0]) === path)).toHaveLength(0);
+			expect(statSpy.mock.calls.filter(call => String(call[0]) === path)).toHaveLength(100);
+		} finally {
+			openSpy.mockRestore();
+			readSpy.mockRestore();
+			readFileSpy.mockRestore();
+			statSpy.mockRestore();
+		}
+	});
+
+	test("a new post reads only the new bytes and the 64 before them", () => {
+		const path = join(freshDir(), "board.jsonl");
+		const entries: Entry[] = [open()];
+		for (let i = 0; i < 20; i++) entries.push(post("A", `message ${i} ${"x".repeat(20)}`));
+		store.appendAll(path, entries);
+		store.forgetBoards();
+		const first = store.load(path)!;
+		const entry = post("B", "fresh");
+		store.append(path, entry);
+		const readSpy = spyOn(fs, "readSync");
+		let next: store.Board | undefined;
+		let total = 0;
+		try {
+			next = store.load(path);
+			total = readSpy.mock.calls.reduce((sum, call) => sum + Number((call as unknown[])[3]), 0);
+		} finally {
+			readSpy.mockRestore();
+		}
+		expect(next).not.toBe(first);
+		expect(next!.posts).toHaveLength(first.posts.length + 1);
+		const bytes = Buffer.byteLength(`${JSON.stringify(entry)}\n`);
+		expect(total).toBe(bytes + 64);
+	});
+
+	test("notices every change to the file on the next load", () => {
+		const path = join(freshDir(), "board.jsonl");
+		const check = (expected?: string) => {
+			const onDisk = fs.existsSync(path) ? store.fold(readFileSync(path, "utf8")) : undefined;
+			expect(store.load(path)).toEqual(onDisk);
+			if (expected !== undefined) expect(onDisk?.title).toBe(expected);
+		};
+		store.appendAll(path, [open("one"), post("A", "hello")]);
+		check("one");
+
+		truncateSync(path, 20);
+		check();
+		store.appendAll(path, [open("two"), post("B", "hi")]);
+		check("two");
+
+		rmSync(path);
+		check();
+		store.appendAll(path, [open("three"), post("C", "back")]);
+		check("three");
+
+		const replacement = join(freshDir(), "replacement.jsonl");
+		store.appendAll(replacement, [open("four"), post("D", "renamed")]);
+		renameSync(replacement, path);
+		check("four");
+
+		// Same size, different content and time.
+		const before = readFileSync(path, "utf8");
+		const changed = before.replace('"title":"four"', '"title":"five"');
+		expect(changed).not.toBe(before);
+		writeFileSync(path, changed);
+		const later = new Date(Date.now() + 5000);
+		utimesSync(path, later, later);
+		check("five");
+
+		// A line being written, then finished.
+		const line = `${JSON.stringify(post("E", "half"))}\n`;
+		appendFileSync(path, line.slice(0, 25));
+		check("five");
+		appendFileSync(path, line.slice(25));
+		check("five");
+		expect(store.load(path)?.posts.at(-1)?.text).toBe("half");
+
+		// A last line without its newline still counts, as in fold.
+		appendFileSync(path, JSON.stringify(post("F", "no newline")));
+		check("five");
+		expect(store.load(path)?.posts.at(-1)?.text).toBe("no newline");
+	});
+
+	test("a trailing unfinished line is read once and kept for the same file state", () => {
+		const path = join(freshDir(), "board.jsonl");
+		store.appendAll(path, [open(), post("A", "one")]);
+		const line = `${JSON.stringify(post("A", "half"))}\n`;
+		appendFileSync(path, line.slice(0, 25));
+		store.forgetBoards();
+		const openSpy = spyOn(fs, "openSync");
+		const readSpy = spyOn(fs, "readSync");
+		const readFileSpy = spyOn(fs, "readFileSync");
+		let first: store.Board | undefined;
+		try {
+			first = store.load(path);
+			expect(first?.posts.map(({ text }) => text)).toEqual(["one"]);
+			for (let i = 0; i < 100; i++) expect(store.load(path)).toBe(first);
+			expect(openSpy.mock.calls.filter(call => String(call[0]) === path)).toHaveLength(1);
+			expect(readSpy.mock.calls.filter(call => call[0] !== undefined)).toHaveLength(1);
+			expect(readFileSpy.mock.calls.filter(call => String(call[0]) === path)).toHaveLength(0);
+		} finally {
+			openSpy.mockRestore();
+			readSpy.mockRestore();
+			readFileSpy.mockRestore();
+		}
+		// Finishing the line is seen at once and matches folding the whole file.
+		appendFileSync(path, line.slice(25));
+		const next = store.load(path)!;
+		expect(next).not.toBe(first);
+		expect(next).toEqual(store.fold(readFileSync(path, "utf8"))!);
+		expect(next.posts.map(({ text }) => text)).toEqual(["one", "half"]);
+	});
+
+	test("roomFacts shares the cache, sees member and session lines anywhere, and notices changes", () => {
+		const path = join(freshDir(), "board.jsonl");
+		store.appendAll(path, [
+			{ t: "session", ts: 1, path: "/tmp/session-one.jsonl" },
+			{ t: "member", ts: 1, ...member("Before") },
+			open("first"),
+			{ t: "member", ts: 2, ...member("During") },
+			open("second"),
+			{ t: "session", ts: 3, path: "/tmp/session-two.jsonl" },
+			{ t: "member", ts: 4, ...member("After") },
+		]);
+		store.forgetBoards();
+		expect([...store.usedNames(path)]).toEqual(["before", "during", "after"]);
+		const facts = store.roomFacts(path);
+		expect(facts.sessions).toEqual(["/tmp/session-one.jsonl", "/tmp/session-two.jsonl"]);
+		const openSpy = spyOn(fs, "openSync");
+		try {
+			for (let i = 0; i < 20; i++) {
+				expect(store.roomFacts(path).names).toBe(facts.names);
+				expect(store.roomFacts(path).sessions).toBe(facts.sessions);
+			}
+			expect(openSpy.mock.calls.filter(call => String(call[0]) === path)).toHaveLength(0);
+		} finally {
+			openSpy.mockRestore();
+		}
+		store.append(path, { t: "member", ts: 5, ...member("Later") });
+		expect([...store.usedNames(path)]).toEqual(["before", "during", "after", "later"]);
+
+		// An unfinished trailing line is folded once and kept for the same file state.
+		const cutPath = join(freshDir(), "cut.jsonl");
+		store.appendAll(cutPath, [open(), { t: "member", ts: 1, ...member("Alpha") }]);
+		const cutLine = `${JSON.stringify({ t: "member", ts: 2, ...member("Beta") })}\n`;
+		appendFileSync(cutPath, cutLine.slice(0, 20));
+		store.forgetBoards();
+		const partial = store.roomFacts(cutPath);
+		expect([...partial.names]).toEqual(["alpha"]);
+		const cutOpen = spyOn(fs, "openSync");
+		try {
+			for (let i = 0; i < 20; i++) expect(store.roomFacts(cutPath).names).toBe(partial.names);
+			expect(cutOpen.mock.calls.filter(call => String(call[0]) === cutPath)).toHaveLength(0);
+		} finally {
+			cutOpen.mockRestore();
+		}
+		appendFileSync(cutPath, cutLine.slice(20));
+		expect([...store.roomFacts(cutPath).names]).toEqual(["alpha", "beta"]);
+	});
+
+	test("appendAll from two processes at once never mixes lines", async () => {
+		const path = join(freshDir(), "board.jsonl");
+		store.appendAll(path, [open()]);
+		const script = `
+			const { appendAll } = await import(${JSON.stringify(join(import.meta.dir, "store.ts"))});
+			const path = ${JSON.stringify(path)};
+			const id = process.argv.at(-1);
+			for (let i = 0; i < 60; i++) {
+				appendAll(path, [0, 1, 2].map(j => ({ t: "post", ts: i, uid: id + ":" + i + ":" + j, from: id, text: "x".repeat(500) })));
+			}
+		`;
+		const writers = ["a", "b"].map(id => Bun.spawn([process.execPath, "-e", script, id], { stderr: "inherit" }));
+		expect(await Promise.all(writers.map(writer => writer.exited))).toEqual([0, 0]);
+		const raw = readFileSync(path, "utf8");
+		const rows = raw.split("\n").filter(line => line !== "");
+		expect(rows).toHaveLength(361);
+		expect(rows.every(line => {
+			try {
+				JSON.parse(line);
+				return true;
+			} catch {
+				return false;
+			}
+		})).toBe(true);
+		const board = store.load(path)!;
+		expect(board.posts.map(({ n }) => n)).toEqual(Array.from({ length: 360 }, (_, i) => i + 1));
+		expect(new Set(board.posts.map(({ uid }) => uid)).size).toBe(360);
+	});
+});
+
+describe("a file deleted after stat", () => {
+	const deleteOnOpen = (path: string) => {
+		const realOpen = fs.openSync as (file: fs.PathLike, flags?: string | number, mode?: number) => number;
+		let deleted = false;
+		const spy = spyOn(fs, "openSync");
+		spy.mockImplementation(((file: fs.PathLike, flags?: string | number, mode?: number) => {
+			if (!deleted && String(file) === path) {
+				deleted = true;
+				rmSync(path);
+			}
+			return realOpen(file, flags, mode);
+		}) as typeof fs.openSync);
+		return spy;
+	};
+
+	const deleteOnRead = (path: string) => {
+		const realRead = fs.readFileSync as (file: fs.PathLike, encoding?: BufferEncoding) => string;
+		let deleted = false;
+		const spy = spyOn(fs, "readFileSync");
+		spy.mockImplementation(((file: fs.PathLike, encoding?: BufferEncoding) => {
+			if (!deleted && String(file) === path) {
+				deleted = true;
+				rmSync(path);
+			}
+			return realRead(file, encoding ?? "utf8");
+		}) as typeof fs.readFileSync);
+		return spy;
+	};
+
+	test("load and roomFacts treat a file deleted before the first open as absent", () => {
+		const path = join(freshDir(), "board.jsonl");
+		const entries: Entry[] = [open("Room"), { t: "member", ts: 1, ...member("Alpha") }, post("Alpha", "hi")];
+		store.appendAll(path, entries);
+		store.forgetBoards();
+		const spy = deleteOnOpen(path);
+		try {
+			expect(store.load(path)).toBeUndefined();
+			expect([...store.roomFacts(path).names]).toEqual([]);
+			expect(store.roomFacts(path).sessions).toEqual([]);
+		} finally {
+			spy.mockRestore();
+		}
+		store.appendAll(path, entries);
+		expect(store.load(path)).toEqual(store.fold(readFileSync(path, "utf8"))!);
+		expect([...store.usedNames(path)]).toEqual(["alpha"]);
+	});
+
+	test("load and roomFacts treat a file deleted during an incremental read as absent", () => {
+		const path = join(freshDir(), "board.jsonl");
+		const entries: Entry[] = [open("Room"), post("Alpha", "x".repeat(80))];
+		store.appendAll(path, entries);
+		store.forgetBoards();
+		expect(store.load(path)?.posts).toHaveLength(1);
+		const fresh = post("Alpha", "new");
+		store.append(path, fresh);
+		const spy = deleteOnOpen(path);
+		try {
+			expect(store.load(path)).toBeUndefined();
+			expect([...store.roomFacts(path).names]).toEqual([]);
+		} finally {
+			spy.mockRestore();
+		}
+		store.appendAll(path, [...entries, fresh]);
+		expect(store.load(path)).toEqual(store.fold(readFileSync(path, "utf8"))!);
+	});
+
+	test("an unfinished last line is read from the opened file, and a delete before open is absent", () => {
+		const path = join(freshDir(), "board.jsonl");
+		store.appendAll(path, [open("Room"), post("Alpha", "one")]);
+		store.forgetBoards();
+		expect(store.load(path)?.posts).toHaveLength(1);
+		appendFileSync(path, '{"t":"post","ts":1,"uid":"cut","from":"Alpha","text":"half');
+		const spy = deleteOnOpen(path);
+		try {
+			expect(store.load(path)).toBeUndefined();
+			expect([...store.roomFacts(path).names]).toEqual([]);
+		} finally {
+			spy.mockRestore();
+		}
+		// The file comes back with the unfinished line: load matches folding the whole file.
+		store.appendAll(path, [open("Room"), post("Alpha", "one")]);
+		appendFileSync(path, '{"t":"post","ts":1,"uid":"cut","from":"Alpha","text":"half');
+		store.forgetBoards();
+		const board = store.load(path)!;
+		expect(board.posts.map(({ text }) => text)).toEqual(["one"]);
+		expect(board).toEqual(store.fold(readFileSync(path, "utf8"))!);
+	});
+
+	test("a file deleted after it is opened still yields one whole board", () => {
+		const path = join(freshDir(), "board.jsonl");
+		store.appendAll(path, [open("Room"), post("Alpha", "one")]);
+		store.forgetBoards();
+		const realRead = fs.readSync as (...args: unknown[]) => number;
+		let deleted = false;
+		const spy = spyOn(fs, "readSync");
+		spy.mockImplementation(((...args: unknown[]) => {
+			if (!deleted) {
+				deleted = true;
+				rmSync(path);
+			}
+			return realRead(...args);
+		}) as typeof fs.readSync);
+		let board: store.Board | undefined;
+		try {
+			board = store.load(path);
+		} finally {
+			spy.mockRestore();
+		}
+		expect(board?.title).toBe("Room");
+		expect(board?.posts).toHaveLength(1);
+		expect(store.load(path)).toBeUndefined();
+	});
+
+	test("BoardFile.refresh treats a file deleted after stat as absent", () => {
+		const path = join(freshDir(), "board.jsonl");
+		store.appendAll(path, [open("Room"), post("Alpha", "one")]);
+		const file = new store.BoardFile(path);
+		expect(file.refresh()?.title).toBe("Room");
+		store.append(path, post("Alpha", "two"));
+		const spy = deleteOnOpen(path);
+		try {
+			expect(file.refresh()).toBeUndefined();
+			expect(file.current()).toBeUndefined();
+		} finally {
+			spy.mockRestore();
+		}
+		store.appendAll(path, [open("Room"), post("Alpha", "one"), post("Alpha", "two")]);
+		expect(file.refresh()).toEqual(store.fold(readFileSync(path, "utf8"))!);
+	});
+
+	test("linkedBoard treats a link file deleted before reading as absent and does not remember it", () => {
+		const dir = freshDir();
+		const target = join(dir, "target.jsonl");
+		const link = join(dir, "link.jsonl");
+		store.append(target, { t: "open", ts: 1, title: "Room", task: "" });
+		store.append(link, { t: "link", ts: 2, path: target });
+		store.forgetLink();
+		const spy = deleteOnRead(link);
+		try {
+			expect(store.linkedBoard(link)).toBe(link);
+		} finally {
+			spy.mockRestore();
+		}
+		store.append(link, { t: "link", ts: 3, path: target });
+		expect(store.linkedBoard(link)).toBe(target);
+	});
+
+	test("errors other than ENOENT still throw", () => {
+		const path = join(freshDir(), "board.jsonl");
+		store.appendAll(path, [open(), post("Alpha", "one")]);
+		store.forgetBoards();
+		const error = Object.assign(new Error("permission denied"), { code: "EACCES" });
+		const spy = spyOn(fs, "openSync");
+		spy.mockImplementation((() => {
+			throw error;
+		}) as typeof fs.openSync);
+		try {
+			expect(() => store.load(path)).toThrow("permission denied");
+		} finally {
+			spy.mockRestore();
+		}
+	});
+});
+
+describe("a file replaced between stat and open", () => {
+	test("load reads one whole file, never a mix of the old and the new", () => {
+		const dir = freshDir();
+		const path = join(dir, "board.jsonl");
+		store.appendAll(path, [open("A"), post("Alpha", "a1")]);
+		store.forgetBoards();
+		expect(store.load(path)?.title).toBe("A");
+		// Change the stamp so the next load opens the file.
+		store.append(path, post("Alpha", "a2"));
+		const replacement = join(dir, "replacement.jsonl");
+		store.appendAll(replacement, [open("B"), post("Beta", "b1"), post("Beta", "b2")]);
+		const realStat = fs.statSync as (file: fs.PathLike, options?: unknown) => fs.Stats;
+		const spy = spyOn(fs, "statSync");
+		spy.mockImplementation(((file: fs.PathLike, options?: unknown) => {
+			const result = realStat(file, options);
+			if (String(file) === path) renameSync(replacement, path);
+			return result;
+		}) as typeof fs.statSync);
+		let board: store.Board | undefined;
+		try {
+			board = store.load(path);
+		} finally {
+			spy.mockRestore();
+		}
+		expect(board).toEqual(store.fold(readFileSync(path, "utf8"))!);
+		expect(board?.title).toBe("B");
+		expect(board?.posts.map(({ text }) => text)).toEqual(["b1", "b2"]);
+	});
+});
+
+describe("board index", () => {
+	const rng = (seed: number) => () => {
+		seed = (seed * 1664525 + 1013904223) >>> 0;
+		return seed / 0x100000000;
+	};
+	const waitsOld = (board: store.Board, member: store.BoardMember, upTo = board.posts.length): string[] => {
+		const waiting: string[] = [];
+		for (const name of member.after ?? []) {
+			const other = board.members.find(known => known.name === name);
+			if (other?.retired !== undefined) continue;
+			const handedOver = board.posts.some(
+				post =>
+					post.n > member.assigned &&
+					post.n <= upTo &&
+					post.from === name &&
+					store.namesIn(post.text).some(written => written.toLowerCase() === member.name.toLowerCase()),
+			);
+			if (!handedOver) waiting.push(name);
+		}
+		return waiting;
+	};
+
+	test("waitsFor matches the old scan on 200 random boards", () => {
+		const random = rng(20261229);
+		const pick = <T,>(list: readonly T[]): T => list[Math.floor(random() * list.length)];
+		const names = ["A", "B", "C", "d", "E", "F"];
+		for (let round = 0; round < 200; round++) {
+			const entries: Entry[] = [open(`R${round}`)];
+			const count = 1 + Math.floor(random() * names.length);
+			const chosen = names.slice(0, count);
+			for (const name of chosen) {
+				const after = random() < 0.5 ? chosen.filter(other => other !== name).filter(() => random() < 0.5) : undefined;
+				const more: Partial<Member> = {};
+				if (after && after.length > 0) more.after = after;
+				if (random() < 0.3) more.group = pick(["Fix", "build"]);
+				entries.push({ t: "member", ts: 1, ...member(name, more) });
+			}
+			const steps = 5 + Math.floor(random() * 25);
+			for (let i = 0; i < steps; i++) {
+				const kind = random();
+				const from = pick(chosen);
+				if (kind < 0.7) {
+					const target = pick(chosen);
+					const style = pick(["plain", "upper", "code", "all", "email", "group"]);
+					const text =
+						style === "plain" ? `hi @${target}` :
+						style === "upper" ? `hi @${target.toUpperCase()}` :
+						style === "code" ? "`@" + target + "`" :
+						style === "all" ? "@all" :
+						style === "email" ? `a@${target}.dev` :
+						`@${pick(["Fix", "build"])}`;
+					entries.push(post(from, text, `u${round}:${i}`));
+				} else if (kind < 0.82) {
+					entries.push({ t: "retire", ts: 2, name: from, reason: "done" });
+				} else if (kind < 0.9) {
+					entries.push({ t: "job", ts: 3, title: `J${i}`, task: "next" });
+				} else {
+					entries.push({ t: "read", ts: 4, name: from, n: Math.floor(random() * (i + 1)) });
+				}
+			}
+			const board = store.fold(lines(...entries))!;
+			for (const known of board.members) {
+				const upTos = [undefined, Math.floor(random() * (board.posts.length + 1)), Math.floor(random() * (board.posts.length + 2))];
+				for (const upTo of upTos) {
+					expect(store.waitsFor(board, known, upTo)).toEqual(waitsOld(board, known, upTo));
+				}
+			}
+			// A board not built by BoardFold builds the same index from its posts.
+			const plain: store.Board = { ...board, posts: [...board.posts], members: [...board.members] };
+			for (const known of plain.members) {
+				expect(store.waitsFor(plain, known)).toEqual(waitsOld(plain, known));
+			}
+		}
+	});
+
+	test("the helper functions match the old scans on 200 random boards", () => {
+		const random = rng(987654321);
+		const pick = <T,>(list: readonly T[]): T => list[Math.floor(random() * list.length)];
+		const names = ["A", "B", "C"];
+		for (let round = 0; round < 200; round++) {
+			const entries: Entry[] = [open(`R${round}`), ...names.map(name => ({ t: "member" as const, ts: 1, ...member(name) }))];
+			const steps = Math.floor(random() * 30);
+			for (let i = 0; i < steps; i++) {
+				if (random() < 0.75) entries.push(post(pick(names), `note ${i} @${pick(names)}`, `u${round}:${i}`));
+				else entries.push({ t: "read", ts: 1, name: pick(names), n: Math.floor(random() * (i + 2)) });
+			}
+			const board = store.fold(lines(...entries))!;
+			for (const name of [...names, "Nobody"]) {
+				const member = board.members.findLast(known => known.name === name);
+				const read = board.reads[name] ?? member?.since ?? 0;
+				const expected = board.posts.filter(post => post.n > read && post.from !== name);
+				expect(store.unreadCount(board, name)).toBe(expected.length);
+				expect(store.lastPostOf(board, name)).toBe(board.posts.findLast(post => post.from === name));
+				expect(store.hasPosted(board, name)).toBe(board.posts.some(post => post.from === name));
+			}
+			for (const entry of entries) {
+				if (entry.t !== "post") continue;
+				expect(store.postByUid(board, entry.uid)).toBe(board.posts.find(post => post.uid === entry.uid));
+			}
+			expect(store.postByUid(board, "missing")).toBeUndefined();
+		}
+	});
+
+	test("handoversTo matches the old scan on random boards", () => {
+		const random = rng(424242);
+		const pick = <T,>(list: readonly T[]): T => list[Math.floor(random() * list.length)];
+		const names = ["Release", "fix-1", "fix_2", "Đức", "ĐỨC", "A"];
+		for (let round = 0; round < 200; round++) {
+			const entries: Entry[] = [open(`R${round}`)];
+			for (const name of names) entries.push({ t: "member", ts: 1, ...member(name) });
+			const steps = Math.floor(random() * 30);
+			for (let i = 0; i < steps; i++) {
+				const from = pick(["Main", ...names]);
+				const target = pick(names);
+				const style = pick(["plain", "upper", "code", "punct", "tilde", "email"]);
+				const text =
+					style === "plain" ? `@${target} You own: x` :
+					style === "upper" ? `@${target.toUpperCase()} You own: x` :
+					style === "code" ? "`@" + target + "`" :
+					style === "punct" ? `done @${target}. You own: x` :
+					style === "tilde" ? `~~~\n@${target}\n~~~` :
+					`@${target}/pkg mail@${target}.dev`;
+				entries.push(post(from, text, `u${round}:${i}`));
+			}
+			const board = store.fold(lines(...entries))!;
+			for (const from of ["Main", ...names, "Nobody"]) {
+				for (const name of [...names, "release", "FIX-1", "nobody"]) {
+					const expected = board.posts
+						.filter(post => post.from === from && store.namesIn(post.text).some(written => written.toLowerCase() === name.toLowerCase()))
+						.map(({ n }) => n);
+					expect(store.handoversTo(board, from, name)).toEqual(expected);
+				}
+			}
+		}
+	});
+
+	test("handoversTo on an old snapshot does not see newer posts", () => {
+		const path = join(freshDir(), "board.jsonl");
+		store.appendAll(path, [
+			open(),
+			{ t: "member", ts: 1, ...member("Release") },
+			post("Main", "@Release You own: one", "u1"),
+			post("Main", "no mention here", "u2"),
+			post("Main", "@release You own: two", "u3"),
+		]);
+		store.forgetBoards();
+		const old = store.load(path)!;
+		const held = store.handoversTo(old, "Main", "Release");
+		expect(held).toEqual([1, 3]);
+		expect(store.handoversTo(old, "Main", "Nobody")).toEqual([]);
+
+		store.appendAll(path, [post("Main", "@Release You own: three", "u4"), post("Main", "@RELEASE You own: four", "u5")]);
+		const next = store.load(path)!;
+		expect(held).toEqual([1, 3]);
+		expect(store.handoversTo(old, "Main", "Release")).toEqual([1, 3]);
+		expect(store.handoversTo(next, "Main", "Release")).toEqual([1, 3, 4, 5]);
+	});
+
+	test("an old snapshot keeps its answers after the file grows", () => {
+		const path = join(freshDir(), "board.jsonl");
+		store.appendAll(path, [
+			open(),
+			{ t: "member", ts: 1, ...member("A") },
+			{ t: "member", ts: 1, ...member("B") },
+			post("A", "@B one", "u1"),
+		]);
+		store.forgetBoards();
+		const old = store.load(path)!;
+		expect(old.posts).toHaveLength(1);
+		expect(store.unreadCount(old, "B")).toBe(1);
+		expect(store.lastPostOf(old, "A")?.uid).toBe("u1");
+		expect(store.lastPostOf(old, "B")).toBeUndefined();
+		expect(store.hasPosted(old, "B")).toBe(false);
+		expect(store.postByUid(old, "u1")?.text).toBe("@B one");
+
+		store.appendAll(path, [post("B", "@A two", "u2"), post("A", "@B three", "u3")]);
+		const next = store.load(path)!;
+		expect(next.posts).toHaveLength(3);
+		expect(old.posts).toHaveLength(1);
+		expect(store.unreadCount(old, "B")).toBe(1);
+		expect(store.unreadCount(old, "A")).toBe(0);
+		expect(store.unreadCount(next, "A")).toBe(1);
+		expect(store.lastPostOf(old, "B")).toBeUndefined();
+		expect(store.lastPostOf(next, "B")?.uid).toBe("u2");
+		expect(store.hasPosted(old, "B")).toBe(false);
+		expect(store.hasPosted(next, "B")).toBe(true);
+		expect(store.postByUid(old, "u2")).toBeUndefined();
+		expect(store.postByUid(next, "u2")?.uid).toBe("u2");
+
+		// A handover written after the old snapshot does not unlock the old snapshot.
+		const path2 = join(freshDir(), "board.jsonl");
+		store.appendAll(path2, [
+			open(),
+			{ t: "member", ts: 1, ...member("A") },
+			post("A", "hello", "p1"),
+			{ t: "member", ts: 2, ...member("B", { after: ["A"] }) },
+		]);
+		store.forgetBoards();
+		const before = store.load(path2)!;
+		const waiting = before.members.find(known => known.name === "B")!;
+		expect(store.waitsFor(before, waiting)).toEqual(["A"]);
+		store.append(path2, post("A", "@B go", "p2"));
+		const after = store.load(path2)!;
+		expect(store.waitsFor(after, after.members.find(known => known.name === "B")!)).toEqual([]);
+		expect(store.waitsFor(before, waiting)).toEqual(["A"]);
+	});
+});
+
 describe("mergeLists", () => {
 	test("a user's key wins over a default one without a warning", async () => {
 		const { lists, warnings } = mergeLists([
@@ -470,6 +1108,38 @@ describe("linked boards", () => {
 		expect(store.linkedBoard(link)).toBe(link);
 		expect(reads(link)).toBe(3);
 		spy.mockRestore();
+	});
+
+	test("a link target that comes back is followed again without forgetting the link", () => {
+		const dir = freshDir();
+		const target = join(dir, "target.jsonl");
+		const link = join(dir, "link.jsonl");
+		store.append(target, { t: "open", ts: 1, title: "Room", task: "" });
+		store.append(link, { t: "link", ts: 2, path: target });
+		store.forgetLink();
+		expect(store.linkedBoard(link)).toBe(target);
+		rmSync(target);
+		expect(store.linkedBoard(link)).toBe(link);
+		expect(store.linkedBoard(link)).toBe(link);
+		store.append(target, { t: "open", ts: 3, title: "Room", task: "" });
+		expect(store.linkedBoard(link)).toBe(target);
+	});
+
+	test("a link whose target is missing from the first look is read once", () => {
+		const dir = freshDir();
+		const target = join(dir, "target.jsonl");
+		const link = join(dir, "link.jsonl");
+		store.append(link, { t: "link", ts: 1, path: target });
+		store.forgetLink();
+		const spy = spyOn(fs, "readFileSync");
+		try {
+			for (let i = 0; i < 20; i++) expect(store.linkedBoard(link)).toBe(link);
+			expect(spy.mock.calls.filter(call => String(call[0]) === link)).toHaveLength(1);
+		} finally {
+			spy.mockRestore();
+		}
+		store.append(target, { t: "open", ts: 2, title: "Room", task: "" });
+		expect(store.linkedBoard(link)).toBe(target);
 	});
 });
 

@@ -9,8 +9,16 @@ export const shownName = (name: string): string => (name === LEAD ? "Lead" : nam
 export const receivers = (to: readonly string[]): string => (to.length > 0 ? ` → ${to.map(shownName).join(", ")}` : "");
 
 /** The first line of a post that says something, as plain text. */
-export const gist = (text: string): string =>
-	(text.split("\n").find(line => line.trim() !== "") ?? "").replace(/[*_`#>]+/g, "").trim();
+export const gist = (text: string): string => {
+	let start = 0;
+	for (;;) {
+		const end = text.indexOf("\n", start);
+		const line = text.slice(start, end === -1 ? undefined : end);
+		if (line.trim() !== "") return line.replace(/[*_`#>]+/g, "").trim();
+		if (end === -1) return "";
+		start = end + 1;
+	}
+};
 
 /** A short age: now, 5m, 3h, 2d. */
 export function ago(ms: number): string {

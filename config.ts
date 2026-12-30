@@ -2,6 +2,7 @@
 // from omp's plugin settings (schema and defaults in package.json); lists and
 // texts from defaults.yml, overridden by the user's and the project's swarm.yml.
 
+import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { lineOf, syntaxLine } from "./config-edit";
@@ -207,7 +208,7 @@ export function mergeLists(layers: { source: string; text: string | undefined }[
 		) =>
 			entries(path, value, target, (key, item) => {
 				const keyPath = [...path.split("."), key];
-				if (closed && layer > 0 && !(key in known(path))) warn(keyPath, `${path}.${key} is not known`);
+				if (closed && layer > 0 && !Object.hasOwn(known(path), key)) warn(keyPath, `${path}.${key} is not known`);
 				else if (item === null) {
 					delete target[key];
 					if (layers) delete layers[key];
@@ -231,7 +232,7 @@ export function mergeLists(layers: { source: string; text: string | undefined }[
 					}
 					const next: YamlMap = { ...lists.duties[id] };
 					for (const [field, item] of Object.entries(duty)) {
-						const check = DUTY_FIELDS[field];
+						const check = Object.hasOwn(DUTY_FIELDS, field) ? DUTY_FIELDS[field] : undefined;
 						if (!check) warn(["duties", id, field], `duties.${id}.${field} is not known`);
 						else if (item === null && field !== "agent") delete next[field];
 						else if (!check.ok(item)) warn(["duties", id, field], `duties.${id}.${field} must be ${check.want}`);
@@ -336,6 +337,47 @@ export const defaultsText = (): Promise<string> => readFile(DEFAULTS_FILE, "utf8
 export const userFile = (agentDir: string): string => join(agentDir, "swarm.yml");
 export const projectFile = (cwd: string): string => join(cwd, ".omp", "swarm.yml");
 
+interface FileStamp {
+	ino: number;
+	size: number;
+	mtimeMs: number;
+	ctimeMs: number;
+}
+
+const NO_FILE: FileStamp = { ino: -1, size: -1, mtimeMs: -1, ctimeMs: -1 };
+const CONFIG_CACHE_LIMIT = 8;
+
+interface ConfigCache {
+	stamps: FileStamp[];
+	settings: Record<string, SettingSchema>;
+	lists: Lists;
+	warnings: string[];
+}
+
+const configCache = new Map<string, ConfigCache>();
+
+function stampOf(path: string): FileStamp {
+	try {
+		const stat = statSync(path, { throwIfNoEntry: false });
+		return stat ? { ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs } : NO_FILE;
+	} catch {
+		return NO_FILE;
+	}
+}
+
+function sameStamps(a: readonly FileStamp[], b: readonly FileStamp[]): boolean {
+	return (
+		a.length === b.length &&
+		a.every(
+			(stamp, i) =>
+				stamp.ino === b[i].ino &&
+				stamp.size === b[i].size &&
+				stamp.mtimeMs === b[i].mtimeMs &&
+				stamp.ctimeMs === b[i].ctimeMs,
+		)
+	);
+}
+
 /** Reads every layer again: an edit applies to the next command, tool call or board. */
 export async function loadConfig(
 	cwd: string,
@@ -343,22 +385,48 @@ export async function loadConfig(
 	stored: Record<string, unknown>,
 	projectTrusted = true,
 ): Promise<Config> {
+	const manifestPath = join(import.meta.dir, "package.json");
 	const user = userFile(agentDir);
 	const project = projectFile(cwd);
+	// omp started in the folder that holds the agent directory: one file, not two layers.
+	// An untrusted project's file is not read or looked at.
+	const readProject = projectTrusted && project !== user;
+	const stamps = [
+		stampOf(manifestPath),
+		stampOf(DEFAULTS_FILE),
+		stampOf(user),
+		readProject ? stampOf(project) : NO_FILE,
+	];
+	const key = `${cwd}\0${agentDir}\0${projectTrusted}`;
+	const cached = configCache.get(key);
+	if (cached && sameStamps(cached.stamps, stamps)) {
+		configCache.delete(key);
+		configCache.set(key, cached);
+		const { values, warnings } = resolveValues(cached.settings, stored);
+		return { values, lists: cached.lists, warnings: [...warnings, ...cached.warnings] };
+	}
 	const [manifest, base, userText, projectText] = await Promise.all([
-		readFile(join(import.meta.dir, "package.json"), "utf8"),
+		readFile(manifestPath, "utf8"),
 		defaultsText(),
 		readText(user),
-		// omp started in the folder that holds the agent directory: one file, not two layers.
-		// An untrusted project's file is not read at all.
-		!projectTrusted || project === user ? undefined : readText(project),
+		readProject ? readText(project) : undefined,
 	]);
-	const { values, warnings } = resolveValues(JSON.parse(manifest).omp.settings, stored);
+	const settings = JSON.parse(manifest).omp.settings as Record<string, SettingSchema>;
+	const { values, warnings } = resolveValues(settings, stored);
 	const merged = mergeLists([
 		{ source: DEFAULTS_FILE, text: base },
 		{ source: user, text: userText },
 		{ source: project, text: projectText },
 	]);
+	// A file that stat saw but could not be read is not remembered: the next call tries again.
+	const read = (stamp: FileStamp, text: string | undefined): boolean => stamp === NO_FILE || text !== undefined;
+	if (read(stamps[2], userText) && read(stamps[3], projectText)) {
+		configCache.set(key, { stamps, settings, lists: merged.lists, warnings: merged.warnings });
+	}
+	if (configCache.size > CONFIG_CACHE_LIMIT) {
+		const oldest = configCache.keys().next().value;
+		if (oldest !== undefined) configCache.delete(oldest);
+	}
 	return { values, lists: merged.lists, warnings: [...warnings, ...merged.warnings] };
 }
 
